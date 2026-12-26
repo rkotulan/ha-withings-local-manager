@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Withings Local Manager",
-        "description": "Přidá panel pro správce s místními profily, nastavením obrazovek a zálohami. Změny zůstanou v Home Assistantu. Bluetooth ani přihlášení k Withings není potřeba."
+        "description": "Přidá panel pro správce s místními profily, nastavením obrazovek a zálohami. Návrhy zůstávají v Home Assistantu. Přenos do váhy vyžaduje připojenou ESPHome proxy a samostatné potvrzení."
       }
     },
     "abort": {

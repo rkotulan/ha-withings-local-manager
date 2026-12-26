@@ -27,7 +27,7 @@ header button{background:transparent;color:inherit;font-size:23px;padding:2px 10
 main{width:min(100%,850px);padding:24px 16px 70px;margin:auto}
 h1,h2,p{margin:0}h1{font-size:clamp(25px,5vw,34px);letter-spacing:-.7px}h2{font-size:19px}
 small,.hint{color:var(--ink);font-size:14px}.hint{margin:6px 0 16px}
-nav{border-bottom:1px solid var(--rule);margin:18px 0;gap:24px}
+nav{border-bottom:1px solid var(--rule);margin:18px 0;gap:12px;flex-wrap:wrap}
 nav button{background:none;color:var(--ink);padding:9px 2px;border-radius:0;border-bottom:3px solid transparent}
 nav .selected{color:inherit;border-bottom-color:#22ad9e}
 section,form{background:var(--card-background-color,#fff);border:1px solid var(--rule);border-radius:18px;padding:19px;margin:12px 0;overflow-wrap:anywhere}
@@ -60,7 +60,7 @@ class WithingsManager extends HTMLElement {
       if (!this.busy) this.save(new FormData(event.target));
     });
     this.shadowRoot.addEventListener("change", (event) => {
-      if (event.target.type === "checkbox")
+      if (event.target.type === "checkbox" && this.editor)
         this.command("toggle", event.target.value);
       if (event.target.id === "upload") this.importFile(event.target.files[0]);
     });
@@ -114,6 +114,33 @@ class WithingsManager extends HTMLElement {
   error(code) {
     const t = this.t.bind(this);
     const messages = {
+      proxy: t(
+        "Spojení s proxy se nepodařilo ověřit. Zkontroluj ESPHome a znovu načti stav.",
+        "Could not verify the proxy connection. Check ESPHome and refresh the status.",
+      ),
+      pin: t("Zadej šest číslic z váhy.", "Enter six digits from the scale."),
+      review: t(
+        "Nejprve zaškrtni potvrzení kontroly všech profilů.",
+        "Review the full list and tick the confirmation box first.",
+      ),
+      details: t(
+        "Pro přenos vyplň pohlaví a datum narození.",
+        "Enter sex and date of birth for the transfer.",
+      ),
+      device_name: t(
+        "Jméno pro váhu může mít po převodu na latinku 1 až 16 znaků.",
+        "The name must have 1–16 characters after conversion to ASCII.",
+      ),
+      roster: t(
+        "Zkontroluj původ profilů, velikost seznamu a hmotnost do 200 kg.",
+        "Check profile origin, list size and the 200 kg weight limit.",
+      ),
+      empty: t("Prázdný seznam nelze odeslat.", "Cannot send an empty list."),
+      pending: t(
+        "Počkej na dokončení předchozího požadavku.",
+        "Wait for the previous request to finish.",
+      ),
+      same: t("Žádné změny k přenosu.", "No changes to send."),
       duplicate: t(
         "Tyto iniciály už někdo používá.",
         "These initials are taken.",
@@ -152,9 +179,9 @@ class WithingsManager extends HTMLElement {
     const t = this.t.bind(this);
     this.shadowRoot.innerHTML = `<style>${css}</style><header><button aria-label="Menu" data-cmd="menu">☰</button><b>Withings Local</b></header>
     <main><small>WITHINGS · WBS13</small><h1>Body Smart</h1>
-    <p class="hint">${t("Změny se ukládají jen v Home Assistantu. Do váhy se zatím nepřenášejí.", "Changes are stored only in Home Assistant. Scale sync is not available yet.")}</p>
+    <p class="hint">${t("Profily se ukládají v Home Assistantu. Přenos přes připojenou proxy vyžaduje samostatné potvrzení.", "Profiles are stored in Home Assistant. Sending via a linked proxy requires separate confirmation.")}</p>
     <div role="alert" id="error" class="error" hidden></div>
-    ${this.data ? (this.editor ? this.form() : `<nav>${button("profiles", t("Profily", "Profiles") + " · " + this.data.profiles.length, "", this.tab === "profiles" ? "selected" : "")}${button("backups", t("Zálohy", "Backups") + " · " + this.data.backups.length, "", this.tab === "backups" ? "selected" : "")}</nav>${this.tab === "profiles" ? this.profiles() : this.backups()}`) : ""}
+    ${this.data ? (this.editor ? this.form() : `<nav>${button("profiles", t("Profily", "Profiles") + " · " + this.data.profiles.length, "", this.tab === "profiles" ? "selected" : "")}${button("backups", t("Zálohy", "Backups") + " · " + this.data.backups.length, "", this.tab === "backups" ? "selected" : "")}${this.data.linked ? button("device", t("Váha", "Scale"), "", this.tab === "device" ? "selected" : "") : ""}</nav>${this.tab === "device" ? this.devicePage() : this.tab === "profiles" ? this.profiles() : this.backups()}`) : ""}
     </main>`;
   }
   profiles() {
@@ -271,14 +298,225 @@ class WithingsManager extends HTMLElement {
       this.error("invalid");
     }
   }
+  disconnectedCallback() {
+    clearTimeout(this.poll);
+  }
+  connectedCallback() {
+    if (this.tab === "device" && this.data?.linked && !this.deviceBusy)
+      this.deviceRequest("status");
+  }
+  async deviceRequest(action, extra = {}) {
+    if (this.deviceBusy) return;
+    clearTimeout(this.poll);
+    this.deviceBusy = true;
+    const revision = this.data.revision;
+    try {
+      const answer = await this._hass.callWS({
+        type: "withings_local_manager/device",
+        action,
+        revision,
+        ...extra,
+      });
+      if (
+        this.tab !== "device" ||
+        !this.isConnected ||
+        this.data.revision !== revision
+      )
+        return;
+      const entering =
+        answer.pair === "pin" &&
+        this.device?.pair === "pin" &&
+        action === "status" &&
+        this.shadowRoot.querySelector("#pin");
+      this.device = answer;
+      if (!entering) this.render();
+      if (
+        ["pairing", "pin"].includes(answer.pair) ||
+        ["queued", "sending"].includes(answer.status)
+      ) {
+        this.poll = setTimeout(() => this.deviceRequest("status"), 2000);
+      }
+    } catch (error) {
+      if (this.tab === "device") {
+        this.device = null;
+        this.render();
+        this.error(error.code);
+      }
+    } finally {
+      this.deviceBusy = false;
+    }
+  }
+  devicePage() {
+    const t = this.t.bind(this),
+      dev = this.device;
+    const refresh = button(
+      "dev-status",
+      t("Ověřit spojení", "Check connection"),
+    );
+    if (!dev) return `<section>${refresh}</section>`;
+    const messages = {
+      seed: t(
+        "Výchozí stav pochází z místní zálohy. Aktuální obsah váhy nebyl načten.",
+        "The baseline comes from a local backup. Live scale settings have not been read.",
+      ),
+      rejected: t(
+        "Proxy odmítla požadavek před přenosem. Ověř spojení a nastavení.",
+        "The proxy rejected the request before transfer. Check the connection and settings.",
+      ),
+      queued: t(
+        "Čekám nejvýše 3 minuty na vážení známé osoby. Telefonu vypni Bluetooth.",
+        "Waiting up to 3 minutes for a recognized user to weigh in. Turn off Bluetooth on the phone.",
+      ),
+      sending: t(
+        "Přenáším změny. Vyčkej na potvrzení váhy.",
+        "Transferring settings. Waiting for the scale to acknowledge them.",
+      ),
+      ack: t(
+        "Váha potvrdila příjem. Výsledek ověř při dalším vážení.",
+        "The scale acknowledged receipt. Verify the result at the next weigh-in.",
+      ),
+      expired: t(
+        "Čas vypršel bez zápisu.",
+        "The request expired before writing.",
+      ),
+      cancelled: t(
+        "Přenos byl před odesláním zrušen.",
+        "Cancelled before writing.",
+      ),
+      mismatch: t(
+        "Chybí známý profil v měření nebo nesouhlasí firmware. Nic neodesláno.",
+        "No matching measurement or unsupported firmware. Nothing sent.",
+      ),
+      uncertain: t(
+        "Výsledek není jistý. Přenos se nebude opakovat. Zkontroluj váhu a spojení.",
+        "Outcome uncertain. No retry will be made. Check the scale and connection.",
+      ),
+    };
+    const pairing = {
+      idle: t(
+        "Spárování použij jen u již nastavené váhy. Běžné vážení ho nepotřebuje.",
+        "Pair only with an already configured scale. Normal weigh-ins do not need pairing.",
+      ),
+      pairing: t(
+        "Čekám na požadavek PINu z váhy.",
+        "Waiting for a PIN request from the scale.",
+      ),
+      paired: t(
+        "Váha potvrdila dokončení párování.",
+        "The scale confirmed pairing.",
+      ),
+      pair_failed: t(
+        "Párování se nepotvrdilo. Zkontroluj displej váhy.",
+        "Pairing was not confirmed. Check the scale display.",
+      ),
+      pin: t(
+        "Zadej šest číslic z displeje váhy.",
+        "Enter the six digits on the scale display.",
+      ),
+    };
+    const active = ["pin", "pairing"].includes(dev.pair);
+    const list = ["added", "edited", "removed"]
+      .map((k, i) =>
+        dev.changes[k].length
+          ? `<p>${[t("Přidat", "Add"), t("Změnit", "Edit"), t("Odebrat", "Remove")][i]} · ${dev.changes[k].map(esc).join(", ")}</p>`
+          : "",
+      )
+      .join("");
+    return `<div class="row"><h2>${esc(dev.node)}</h2>${refresh}</div>
+    <section><h2>${t("Přenos do váhy", "Send to scale")}</h2>
+    <p class="hint">${esc(messages[dev.status] || dev.status)}</p>
+    ${
+      dev.ticket
+        ? dev.status === "queued"
+          ? button("dev-cancel", t("Zrušit čekání", "Cancel transfer"))
+          : ""
+        : !dev.changed
+          ? t(
+              "Návrh odpovídá poslednímu známému seznamu.",
+              "Draft matches the last known list.",
+            )
+          : `<strong>${this.data.profiles.length} ${t("profilů", "profiles")} · ${dev.changes.screens} ${t("obrazovek", "screens")}</strong>${list}
+      ${
+        dev.token
+          ? `<p class="error">${dev.mode === "screens" ? t("Odešle se celý seznam obrazovek. Profily se nezmění.", "Replace all screen preferences. Profiles stay unchanged.") : t("Odešle se celý seznam osob a obrazovek včetně všech uvedených změn.", "Replace the complete roster and screen preferences with the proposed settings.")}</p>
+      <label><input id="reviewed" type="checkbox">${t("Ověřil jsem všechny profily. Od poslední zálohy ani přenosu se ve Withings nic nezměnilo.", "I reviewed all profiles and no other app has changed them since the last backup or transfer.")}</label>
+      <div class="actions end">${button("dev-send", t("Potvrdit a odeslat", "Confirm and send"), "", "primary")}${button("dev-status", t("Zpět", "Back"))}</div>`
+          : active
+            ? ""
+            : button(
+                "dev-preview",
+                t("Zkontrolovat změny", "Review changes"),
+                "",
+                "primary",
+              )
+      }`
+    }</section>
+    <section><h2>${t("Párování Bluetooth", "Bluetooth pairing")}</h2>
+    <p class="hint">${esc(pairing[dev.pair] || dev.pair)}</p>
+    ${
+      dev.pair === "pin"
+        ? `<label>PIN<input type="password" id="pin" maxlength="6" inputmode="numeric" autocomplete="off"></label><div class="end">${button("dev-pin", t("Potvrdit PIN", "Submit PIN"), "", "primary")}</div>`
+        : !active && !dev.ticket
+          ? button("dev-pair", t("Spárovat váhu", "Pair scale"))
+          : ""
+    }</section>`;
+  }
+  deviceCommand(action) {
+    if (this.deviceBusy) return;
+    const t = this.t.bind(this);
+    if (
+      action === "pair" &&
+      !confirm(
+        t(
+          "Na již nastavené váze otevři režim párování a vypni Bluetooth telefonu. Zahájit párování?",
+          "Open pairing mode on the configured scale and turn off Bluetooth on your phone. Start pairing?",
+        ),
+      )
+    )
+      return;
+    if (action === "pin") {
+      const input = this.shadowRoot.querySelector("#pin");
+      if (!/^[0-9]{6}$/.test(input.value)) return this.error("pin");
+      const pin = input.value;
+      input.value = "";
+      return this.deviceRequest("pin", { pin });
+    }
+    if (action === "send") {
+      if (
+        !this.device?.token ||
+        !this.shadowRoot.querySelector("#reviewed")?.checked
+      )
+        return this.error("review");
+      return this.deviceRequest("send", {
+        target: this.device.token,
+        confirmed: true,
+      });
+    }
+    if (action === "cancel")
+      return this.deviceRequest("cancel", { target: this.device.ticket });
+    return this.deviceRequest(action);
+  }
   command(cmd, id) {
+    if (cmd.startsWith("dev-")) return this.deviceCommand(cmd.slice(4));
+    if (cmd === "device") {
+      this.tab = "device";
+      this.device = null;
+      this.render();
+      return this.deviceRequest("status");
+    }
     const t = this.t.bind(this);
     if (cmd === "menu")
       return this.dispatchEvent(
         new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true }),
       );
-    if (cmd === "reload") return this.load("get");
+    if (cmd === "reload") {
+      clearTimeout(this.poll);
+      this.tab = "profiles";
+      this.device = null;
+      return this.load("get");
+    }
     if (cmd === "profiles" || cmd === "backups") {
+      clearTimeout(this.poll);
       this.tab = cmd;
       return this.render();
     }

@@ -13,15 +13,41 @@ sys.path.insert(0, str(component))
 from model import Invalid, initial, transition
 
 state = initial()
+operations = []
 
 
 def manage(msg):
     global state
+    if msg["type"] == "withings_local_manager/device":
+        op = msg["action"]
+        operations.append(op)
+        view = {
+            "node": "test-proxy",
+            "pair": "idle",
+            "status": "seed",
+            "ticket": "",
+            "changes": {"edited": ["ABC"], "added": [], "removed": [], "screens": 1},
+            "changed": True,
+        }
+        if op == "preview":
+            view.update(token="test", mode="screens")
+        if op == "send":
+            assert msg["confirmed"] and msg["target"] == "test"
+            view.update(ticket="test", status="queued")
+        if op == "cancel":
+            assert msg["target"] == "test"
+            view.update(status="cancelled")
+        if op == "pair":
+            view.update(pair="pin")
+        if op == "pin":
+            assert msg["pin"] == "012345"
+            view.update(pair="paired")
+        return view
     assert msg["type"] == "withings_local_manager/manage"
     try:
         if msg["action"] != "get":
             state = transition(state, msg)
-        return state
+        return {**state, "linked": True}
     except Invalid as exc:
         return {"error": str(exc)}
 
@@ -121,6 +147,22 @@ with sync_playwright() as pw:
     language("en-US")
     page.get_by_text("Check the profile or backup format.", exact=False).wait_for()
     assert len(state["profiles"]) == 1
+    page.set_viewport_size({"width": 360, "height": 800})
+    click("device")
+    click("dev-preview")
+    click("dev-send")
+    page.get_by_text("Review the full list", exact=False).wait_for()
+    assert operations == ["status", "preview"]
+    fits()
+    page.locator("#reviewed").check()
+    click("dev-send")
+    click("dev-cancel")
+    page.get_by_text("Cancelled before writing.", exact=True).wait_for()
+    click("dev-pair")
+    page.locator("#pin").fill("012345")
+    click("dev-pin")
+    page.get_by_text("The scale confirmed pairing.", exact=True).wait_for()
+    assert operations == ["status", "preview", "send", "cancel", "pair", "pin"]
     assert not errors, errors
     browser.close()
     print("PASS mobile and desktop profile / screen / backup flow")

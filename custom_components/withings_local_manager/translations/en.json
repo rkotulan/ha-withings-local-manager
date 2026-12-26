@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Withings Local Manager",
-        "description": "Add an administrator panel for local profiles, screen preferences and backups. Changes stay in Home Assistant. No Bluetooth connection or Withings login is required."
+        "description": "Add an administrator panel for local profiles, screen preferences and backups. Drafts stay in Home Assistant. Sending settings requires a linked ESPHome proxy and explicit confirmation."
       }
     },
     "abort": {
