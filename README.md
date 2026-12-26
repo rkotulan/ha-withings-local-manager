@@ -1,8 +1,8 @@
 # Withings Local Manager
 
-Manage Withings Body Smart (WBS13) profile plans, screen preferences and local backups in a Home Assistant administrator panel. Available in English and Czech. [Český návod](README.cs.md)
+Manage Withings Body Smart (WBS13) profile plans, screen preferences and local backups in a Home Assistant administrator panel. The panel follows the Home Assistant user language and switches between Czech and English without discarding open edits. Other languages fall back to English. [Český návod](README.cs.md)
 
-**Version 0.1.0 is a local editor.** The panel starts empty and stores changes in Home Assistant. It does not read or write the scale, change ESPHome firmware, enroll a device, or import measurement history. An existing measurement integration can keep running independently.
+**Version 0.1.1 is a local editor.** The panel starts empty and stores changes in Home Assistant. It does not read or write the scale, change ESPHome firmware, enroll a device, or import measurement history. An existing measurement integration can keep running independently.
 
 ## Install through HACS
 
@@ -22,7 +22,7 @@ For manual installation, copy `custom_components/withings_local_manager` into th
 - Before a profile change, import or restore, the manager saves the current list. It keeps the 20 most recent automatic snapshots and up to 10 manual snapshots. A stale browser session must reload before editing.
 - Download the current list or a snapshot as JSON. Import and restore replace **all local profiles** after confirmation. The file contains profiles and screen order only. Import accepts the manager's own `withings-local-manager/1` format. A device backup or a Home Assistant system backup uses a different format.
 
-[Preview the profile editor in Czech](docs/profile-cs.png)
+![Profile editor in English](docs/profile-en.png)
 
 ## Privacy and removal
 

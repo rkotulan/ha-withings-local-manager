@@ -36,8 +36,16 @@ with sync_playwright() as pw:
     page.expose_function("manage", manage)
     page.set_content("<withings-local-manager></withings-local-manager>")
     page.add_script_tag(path=str(component / "panel.js"))
-    page.evaluate("""document.querySelector("withings-local-manager").hass={language:"cs",
-      async callWS(msg){const r=await manage(msg); if(r.error)throw {code:r.error}; return r;}}""")
+
+    def language(code):
+        page.evaluate(
+            """language => {document.querySelector("withings-local-manager").hass={language,
+          async callWS(msg){const r=await manage(msg); if(r.error)throw {code:r.error}; return r;}}}""",
+            code,
+        )
+
+    language("en-GB")
+    page.get_by_text("Create your first profile", exact=True).wait_for()
 
     def click(cmd):
         page.locator(f'[data-cmd="{cmd}"]').first.click()
@@ -51,16 +59,25 @@ with sync_playwright() as pw:
         )
 
     click("add")
+    page.get_by_text("New profile", exact=True).wait_for()
     fits()
     field("name", "Test <A>")
     field("initials", "abc")
     field("height_cm", "172")
     field("weight_kg", "72.5")
     click("full")
+    page.get_by_role("button", name="Move down · Fat mass").wait_for()
     click("down")
     page.locator("input[value=heart_rate]").uncheck()
+    language("cs-CZ")
+    page.get_by_text("Nový profil", exact=True).wait_for()
+    assert page.locator("input[name=name]").input_value() == "Test <A>"
+    assert not page.locator("input[value=heart_rate]").is_checked()
     page.locator("[type=submit]").click()
     page.get_by_text("Test <A>", exact=False).first.wait_for()
+    page.get_by_text("Orientační hmotnost 72,5 kg", exact=False).wait_for()
+    language("en")
+    page.get_by_text("Reference weight 72.5 kg", exact=False).wait_for()
     fits()
     assert state["profiles"][0]["screens"] == [
         "weight",
@@ -69,19 +86,21 @@ with sync_playwright() as pw:
         "visceral_fat",
     ]
     click("edit")
+    page.get_by_text("Edit profile", exact=True).wait_for()
     click("minimal")
     page.locator("[type=submit]").click()
     page.locator("[data-cmd=edit]").wait_for()
     assert state["profiles"][0]["screens"] == ["weight"]
     click("backups")
+    page.get_by_text("Profile and screen backups", exact=True).wait_for()
     fits()
     click("restore")
     click("profiles")
-    page.get_by_text("Viscerální tuk").wait_for()
+    page.get_by_text("Visceral fat").wait_for()
     page.set_viewport_size({"width": 1080, "height": 900})
     click("backups")
     click("backup")
-    page.get_by_text("Ruční", exact=False).first.wait_for()
+    page.get_by_text("Manual ·", exact=False).first.wait_for()
     with page.expect_download() as downloaded:
         click("export")
     click("profiles")
@@ -91,7 +110,16 @@ with sync_playwright() as pw:
     assert state["profiles"] == []
     click("backups")
     page.locator("#upload").set_input_files(downloaded.value.path())
+    page.get_by_text("Profiles · 1").wait_for()
+    language("cs")
     page.get_by_text("Profily · 1").wait_for()
+    page.get_by_text("Ruční ·", exact=False).first.wait_for()
+    page.locator("#upload").set_input_files(
+        {"name": "bad.json", "mimeType": "application/json", "buffer": b"{}"}
+    )
+    page.get_by_text("Zkontroluj údaje a formát zálohy.", exact=False).wait_for()
+    language("en-US")
+    page.get_by_text("Check the profile or backup format.", exact=False).wait_for()
     assert len(state["profiles"]) == 1
     assert not errors, errors
     browser.close()

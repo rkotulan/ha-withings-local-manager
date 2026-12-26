@@ -1,8 +1,8 @@
 # Withings Local Manager
 
-Panel pro správu místních profilů, obrazovek a záloh pro Withings Body Smart (WBS13). Nabízí češtinu i angličtinu.
+Panel pro správu místních profilů, obrazovek a záloh pro Withings Body Smart (WBS13). Panel přebírá jazyk uživatele z Home Assistantu. Při změně mezi češtinou a angličtinou zachová rozepsané údaje. Pro ostatní jazyky použije angličtinu.
 
-**Verze 0.1.0 ukládá změny pouze v Home Assistantu.** Panel začíná prázdný. Nenahrává firmware, nečte ani nepřepisuje profily v přístroji a nezasahuje do historie měření. Stávající přenos měření může dál běžet nezávisle.
+**Verze 0.1.1 ukládá změny pouze v Home Assistantu.** Panel začíná prázdný. Nenahrává firmware, nečte ani nepřepisuje profily v přístroji a nezasahuje do historie měření. Stávající přenos měření může dál běžet nezávisle.
 
 ## Instalace
 

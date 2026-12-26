@@ -16,8 +16,8 @@ const esc = (value) =>
         c
       ],
   );
-const button = (cmd, label, id = "", cls = "") =>
-  `<button type="button" class="${cls}" data-cmd="${cmd}" data-id="${esc(id)}">${label}</button>`;
+const button = (cmd, label, id = "", cls = "", accessibleName = "") =>
+  `<button type="button" class="${cls}" data-cmd="${cmd}" data-id="${esc(id)}"${accessibleName ? ` aria-label="${esc(accessibleName)}"` : ""}>${label}</button>`;
 const css = `
 :host{display:block;height:100%;overflow:auto;background:var(--primary-background-color,#f3f6f7);color:var(--primary-text-color,#162d39);font:16px/1.5 var(--paper-font-body1_-_font-family,system-ui,sans-serif);--accent:#00756e;--ink:var(--secondary-text-color,#526672);--rule:var(--divider-color,#d9e3e7)}
 *{box-sizing:border-box}
@@ -66,14 +66,29 @@ class WithingsManager extends HTMLElement {
     });
   }
   set hass(value) {
+    if (!value) return;
     this._hass = value;
-    if (!this.started && value) {
+    const locale = value.language || value.locale?.language || "en";
+    if (this.locale === locale) return;
+    this.locale = locale;
+    this.lang = /^cs(-|$)/i.test(locale) ? "cs" : "en";
+    if (!this.started) {
       this.started = true;
-      this.load("get");
+      return this.load("get");
     }
+    // Rebuild translated labels without saving or discarding an open draft.
+    const form = this.shadowRoot.querySelector("form");
+    const draft = form && new FormData(form);
+    const error = this.shadowRoot.querySelector("#error");
+    this.render();
+    if (draft) {
+      const fields = this.shadowRoot.querySelector("form").elements;
+      for (const [key, val] of draft) fields.namedItem(key).value = val;
+    }
+    if (error && !error.hidden) this.error(error.dataset.code);
   }
   t(cs, en) {
-    return this._hass.language === "cs" ? cs : en;
+    return this.lang === "cs" ? cs : en;
   }
   title(key) {
     return this.t(...screens[key]);
@@ -123,6 +138,7 @@ class WithingsManager extends HTMLElement {
     };
     if (!this.shadowRoot.querySelector("#error")) this.render();
     const box = this.shadowRoot.querySelector("#error");
+    box.dataset.code = code;
     box.innerHTML =
       (Object.hasOwn(messages, code)
         ? messages[code]
@@ -152,7 +168,7 @@ class WithingsManager extends HTMLElement {
               (
                 p,
               ) => `<section><div class="row"><h2>${esc(p.name)} <small> · ${esc(p.initials)}</small></h2>${button("edit", t("Upravit", "Edit"), p.id)}</div>
-      <p class="hint">${p.height_cm} cm · ${t("Orientační hmotnost", "Reference weight")} ${p.weight_kg} kg</p>
+      <p class="hint">${p.height_cm.toLocaleString(this.locale)} cm · ${t("Orientační hmotnost", "Reference weight")} ${p.weight_kg.toLocaleString(this.locale)} kg</p>
       ${p.screens.map((s) => `<span class="chip">${this.title(s)}</span>`).join("")}</section>`,
             )
             .join("")
@@ -170,7 +186,7 @@ class WithingsManager extends HTMLElement {
         .map(
           (
             b,
-          ) => `<section><b>${b.kind === "manual" ? t("Ruční", "Manual") : t("Automatická", "Automatic")} · ${esc(new Date(b.created).toLocaleString(this._hass.language))}</b>
+          ) => `<section><b>${b.kind === "manual" ? t("Ruční", "Manual") : t("Automatická", "Automatic")} · ${esc(new Date(b.created).toLocaleString(this.locale))}</b>
       <p class="hint">${b.profiles.length} / 8 · ${b.profiles.map((p) => esc(p.initials)).join(", ")}</p>
       <div class="actions">${button("restore", t("Obnovit", "Restore"), b.id)}${button("export", t("Stáhnout", "Download"), b.id)}${button("delete_backup", t("Smazat", "Delete"), b.id, "danger")}</div></section>`,
         )
@@ -214,7 +230,7 @@ class WithingsManager extends HTMLElement {
           s,
           i,
         ) => `<div class="row screen"><label><input type="checkbox" value="${s}" ${s === "weight" ? "disabled" : ""} ${list.includes(s) ? "checked" : ""}>${this.title(s)}</label>
-      <div class="actions">${i > 1 && i < list.length ? button("up", "↑", s) : ""}${i > 0 && i < list.length - 1 ? button("down", "↓", s) : ""}</div></div>`,
+      <div class="actions">${i > 1 && i < list.length ? button("up", "↑", s, "", this.t("Posunout nahoru", "Move up") + " · " + this.title(s)) : ""}${i > 0 && i < list.length - 1 ? button("down", "↓", s, "", this.t("Posunout dolů", "Move down") + " · " + this.title(s)) : ""}</div></div>`,
       )
       .join("");
   }
@@ -231,11 +247,9 @@ class WithingsManager extends HTMLElement {
   confirmChange(count) {
     return confirm(
       this.t(
-        "Nahradit všechny místní profily? Počet profilů po obnově bude ",
-        "Replace all local profiles? Restored profile count will be ",
-      ) +
-        count +
-        ".",
+        `Nahradit všechny místní profily? Počet profilů po obnově bude ${count}.`,
+        `Restore ${count} ${count === 1 ? "profile" : "profiles"}? This will replace all local profiles.`,
+      ),
     );
   }
   async importFile(file) {
