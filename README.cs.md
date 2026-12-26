@@ -17,6 +17,8 @@ Přidej až osm členů. Každý musí mít vlastní iniciály o délce jednoho 
 
 První obrazovkou je vždy hmotnost. Pro další obrazovky lze vybrat a seřadit tělesný tuk, svalovou hmotu, viscerální tuk a tep. Můžeš také použít volbu **Jen hmotnost**. Jde o návrh nastavení pro jednotlivé osoby.
 
+![Ukázka úpravy místního profilu](docs/profile-cs.png)
+
 ## Zálohy
 
 Před změnou seznamu, importem nebo obnovou vznikne automatická záloha. Zůstává posledních 20 automatických záloh a až 10 ručních. Záloha obsahuje všechny místní profily a pořadí obrazovek. Při obnově se nahrazuje celý místní seznam.

@@ -30,7 +30,12 @@ async def run():
         hass.http.async_register_static_paths.assert_awaited_once()
         assert await async_setup_entry(hass, None)
         assert hass.data[DATA_PANELS][PANEL].require_admin
-        assert ManagerFlow.VERSION == 1
+        hass.config_entries = Mock()
+        hass.config_entries.async_entries.return_value = []
+        flow = ManagerFlow()
+        flow.hass = hass
+        assert (await flow.async_step_user())["type"] == "form"
+        assert (await flow.async_step_user({}))["type"] == "create_entry"
         name = DOMAIN + "/manage"
         handler, schema = hass.data["websocket_api"][name]
         client = SimpleNamespace(

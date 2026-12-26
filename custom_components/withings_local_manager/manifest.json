@@ -1,6 +1,7 @@
 {
   "domain": "withings_local_manager",
   "name": "Withings Local Manager",
+  "categories": ["health_wellbeing"],
   "codeowners": ["@rkotulan"],
   "config_flow": true,
   "dependencies": ["frontend", "http", "panel_custom", "websocket_api"],

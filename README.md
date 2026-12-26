@@ -22,6 +22,8 @@ For manual installation, copy `custom_components/withings_local_manager` into th
 - Before a profile change, import or restore, the manager saves the current list. It keeps the 20 most recent automatic snapshots and up to 10 manual snapshots. A stale browser session must reload before editing.
 - Download the current list or a snapshot as JSON. Import and restore replace **all local profiles** after confirmation. The file contains profiles and screen order only. Import accepts the manager's own `withings-local-manager/1` format. A device backup or a Home Assistant system backup uses a different format.
 
+[Preview the profile editor in Czech](docs/profile-cs.png)
+
 ## Privacy and removal
 
 Administrators can view all profiles. The integration keeps the roster and snapshots in the Home Assistant config directory under `.storage/withings_local_manager`. No Withings password, association key or Bluetooth PIN is required. Protect Home Assistant backups and exported JSON files as personal data. Downloads are unencrypted. Never include a real backup in a public issue.
