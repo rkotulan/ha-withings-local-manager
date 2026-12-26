@@ -9,11 +9,13 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, PANEL
 from .model import Invalid, check_state, initial, transition
 
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PATH = f"/{DOMAIN}/panel.js"
 
 
