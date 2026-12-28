@@ -1,0 +1,41 @@
+# Vývoj a vydávání verzí · Withings Local Manager
+
+[English](CONTRIBUTING.md) · [Český návod](README.cs.md) · [Konfigurace CI](.github/workflows/checks.yml)
+
+**Sloučení do `main` spustí kontroly a připraví balíčky ke stažení.** Tag i veřejné vydání na GitHubu vytváří správce projektu ručně.
+
+## Od změny k vydání
+
+1. Pro novou změnu založ krátkodobou větev z aktuálního `develop`, například `feature/nazev-zmeny`. Otevři pull request do `develop`. V popisu uveď, co se změnilo a jak jsi to ověřil. Používej smyšlené údaje. Vynech osobní měření, přístupové údaje a soukromé zálohy.
+2. Až budou změny připravené k vydání, aktualizuj verzi a [přehled změn](CHANGELOG.md) v `develop`. Otevři pull request z `develop` do `main` a zkontroluj celý rozdíl proti veřejné větvi.
+3. Po úspěšných kontrolách změny sluč. V **Actions → Checks** počkej na výsledek pro nový commit v `main`. Poznamenej si jeho SHA pro vytvoření tagu.
+
+## Kdy běží CI
+
+| Událost na GitHubu | Kontroly a ověření balíčků | Balíčky ke stažení |
+| --- | --- | --- |
+| Samotný push do `feature/*` bez otevřeného pull requestu | Ne | Ne |
+| Otevření nebo aktualizace pull requestu do `develop` či `main` | Ano | Ne |
+| Push do `develop` | Ano | Ne |
+| Push do `main` včetně sloučení | Ano | Po úspěchu |
+| Push tagu `v*` | Ano, včetně ověření verze | Po úspěchu |
+
+Úloha `package` čeká na `tests`, `esphome`, `hacs`, `hassfest`. Potom sestaví balíčky z kontrolovaného commitu a ověří jejich SHA-256. Při chybě nejdřív oprav příčinu v `develop`. Sloučení pouze v místním Gitu nespustí GitHub Actions.
+
+Pro `main` doporučujeme v nastavení GitHubu vyžadovat pull request a úspěšné kontroly včetně `package`. Samotný workflow přímému pushi nezabrání.
+
+## Příprava verze
+
+1. Verzi správce a obou komponent ESPHome měň společně. Výchozí údaj je v [manifest.json](custom_components/withings_local_manager/manifest.json). Sjednoť ho s `__init__.py`, `node.txt`, `panel.js` a [control.h](esphome/components/withings_manager/control.h). Zkontroluj také odkazy na tag v návodech.
+2. Spusť `python -m unittest discover -s tests`. [Test verze](tests/test_release.py) porovnává manifest s údaji v panelu, šabloně, firmwaru a přehledu změn.
+3. Pro kontrolu ukázek spusť v prostředí s ESPHome `python tests/check_esphome.py`. Do vydání tagu používej místní zdroj komponent. CI kontroluje konfigurace. Sestavení firmwaru a zkoušku na skutečné váze ověř zvlášť.
+
+Balíčky můžeš ověřit místně příkazem `python tools/package.py packages` z kořene repozitáře. Skript čte commit `HEAD`. Cílová složka `packages` ještě nesmí existovat.
+
+## Vydání na GitHubu
+
+- [ ] Vytvoř tag `vX.Y.Z` na ověřeném commitu z `main` a odešli jen tento tag. Například verzi `0.15.0` odpovídá `v0.15.0`. Při neshodě verze úloha `package` selže.
+- [ ] V **Actions → Checks** vyber běh pro tag a ověř SHA commitu. Po úspěchu stáhni artefakt `withings-local-<SHA>` a rozbal vnější archiv.
+- [ ] V rozbalené složce spusť `sha256sum --check SHA256SUMS.txt`. V PowerShellu můžeš porovnat výstup `Get-FileHash -Algorithm SHA256 -Path *.zip` s odpovídajícím řádkem v `SHA256SUMS.txt`.
+- [ ] V **Releases** připrav vydání pro existující tag. Vlož poznámky k této verzi a přilož `withings-local-manager-<version>.zip`, `body-smart-esphome-<version>.zip` a `SHA256SUMS.txt`. Oba ZIPy ponech zabalené. Před zveřejněním ověř načtení komponent ESPHome z nového tagu. Soukromý firmware do vydání nepatří.
+- [ ] Zveřejni vydání a ověř instalaci i aktualizaci přes Marketplace nebo HACS. Zkontroluj načtení panelu a nové vážení na již aktivované váze.

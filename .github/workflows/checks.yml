@@ -1,5 +1,10 @@
 name: Checks
-on: [push, pull_request]
+on:
+  push:
+    branches: [develop, main]
+    tags: ['v*']
+  pull_request:
+    branches: [develop, main]
 permissions:
   contents: read
 jobs:
@@ -14,10 +19,25 @@ jobs:
           python-version: "3.14"
       - run: python -m unittest discover -s tests -v
       - run: g++ -std=c++17 tests/test_transaction.cpp -o /tmp/test_transaction && /tmp/test_transaction
+      - run: g++ -std=c++17 -Wall -Wextra -Werror tests/test_body_smart.cpp -o /tmp/test_body_smart && /tmp/test_body_smart
+      - run: python tests/bridge_replay.py /tmp/test_body_smart
+      - run: npm ci --ignore-scripts && npm run check
+        working-directory: tools/http-key
       - run: node --check custom_components/withings_local_manager/panel.js
       - run: python -m pip install playwright
       - run: python -m playwright install --with-deps chromium --only-shell
       - run: python tests/panel_smoke.py
+  esphome:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install esphome==2026.12.2
+      - run: python tests/check_esphome.py
   hacs:
     runs-on: ubuntu-latest
     steps:
@@ -34,3 +54,24 @@ jobs:
         with:
           persist-credentials: false
       - uses: home-assistant/actions/hassfest@master
+  package:
+    needs: [tests, esphome, hacs, hassfest]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python tools/package.py "$RUNNER_TEMP/packages"
+      - name: Verify package checksums
+        working-directory: ${{ runner.temp }}/packages
+        run: sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        with:
+          name: withings-local-${{ github.sha }}
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
+          compression-level: 0

@@ -1,0 +1,80 @@
+esphome:
+  name: body-smart-lab
+esp32:
+  board: nodemcu-32s
+  framework:
+    type: esp-idf
+    version: 5.5.6
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [withings_manager, body_smart]
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+logger:
+  level: WARN
+time:
+  - platform: homeassistant
+esp32_ble:
+  io_capability: keyboard_display
+  # For a shared proxy with three active proxy slots, enable this too.
+  # max_connections: 4
+esp32_ble_tracker:
+ble_client:
+  - id: scale_link
+    mac_address: !secret scale_ble_address
+    auto_connect: false
+
+withings_manager:
+  id: wlm
+  access: !secret wlm_access
+
+api:
+  actions:
+    - action: wlm_control
+      supports_response: only
+      variables:
+        access_code: string
+        operation: string
+        ticket: string
+        payload_hex: string
+      then:
+        - api.respond:
+            data: !lambda |-
+              root["result"] = id(wlm).call(access_code, operation, ticket, payload_hex);
+  encryption:
+    key: !secret api_encryption_key
+
+body_smart:
+  id: scale
+  # Enable after linking the HA manager to drain the queue.
+  store_history: false
+  # Optional pending measurements in ESP32 NVS. Requires store_history.
+  persist_history: false
+  ble_client_id: scale_link
+  manager_id: wlm
+  allow_pairing: false
+  allow_screens: false
+  allow_settings: false
+  # For key entry in HA, use allow_key_update: true instead of the next line.
+  # Keep both only if you also want a compiled fallback.
+  association_key: !secret scale_association_key
+  status: { name: "Scale link" }
+  members:
+    - user_id: !secret scale_user_1
+      weight: { name: "Person 1 weight" }
+      measured_at: { name: "Person 1 last reading" }
+      fat_mass: { name: "Person 1 fat mass" }
+      muscle_mass: { name: "Person 1 muscle mass" }
+      bone_mass: { name: "Person 1 bone mass" }
+      water: { name: "Person 1 water" }
+      heart_rate: { name: "Person 1 heart rate" }
+      visceral_fat: { name: "Person 1 visceral fat" }
+      bmr: { name: "Person 1 BMR" }
+      metabolic_age: { name: "Person 1 metabolic age" }
+    - user_id: !secret scale_user_2
+      weight: { name: "Person 2 weight" }
+      measured_at: { name: "Person 2 last reading" }
