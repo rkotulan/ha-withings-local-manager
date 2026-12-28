@@ -73,6 +73,8 @@ After a dropped screen transfer the proxy can retry on the next recognized readi
 
 ## Development
 
+After all checks pass, the **Checks** workflow uploads an artifact named `withings-local-<commit>` with the two installation ZIPs and `SHA256SUMS.txt`. Extract the outer artifact before installing. The HA ZIP goes directly into `/config/custom_components/withings_local_manager/`. The ESPHome ZIP contains source and examples. To reproduce the packages from the current commit, run `python tools/package.py <new-directory>`. For a release, use the artifact from the matching `v` tag. The workflow does not publish releases.
+
 Run `python -m unittest discover -s tests`, then the [project checks](.github/workflows/checks.yml). With Python Playwright and Chromium installed, run `python tests/panel_smoke.py` and regenerate fictional previews with `python tests/preview.py`. The optional `tests/ha_smoke.py` exercises HA Core 2026.12.3 with temporary storage. See [ESPHome checks](esphome/README.md#development) for C++ tests and build instructions.
 
 Independent community project, unaffiliated with Withings. The public configuration still needs end-to-end testing on physical hardware.

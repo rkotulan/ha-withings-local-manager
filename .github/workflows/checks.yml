@@ -49,3 +49,23 @@ jobs:
         with:
           persist-credentials: false
       - uses: home-assistant/actions/hassfest@master
+  package:
+    needs: [tests, esphome, hacs, hassfest]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python tools/package.py "$RUNNER_TEMP/packages"
+      - name: Verify package checksums
+        working-directory: ${{ runner.temp }}/packages
+        run: sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: withings-local-${{ github.sha }}
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
+          compression-level: 0
