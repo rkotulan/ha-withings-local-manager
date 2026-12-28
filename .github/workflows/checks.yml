@@ -1,5 +1,10 @@
 name: Checks
-on: [push, pull_request]
+on:
+  push:
+    branches: [develop, main]
+    tags: ['v*']
+  pull_request:
+    branches: [develop, main]
 permissions:
   contents: read
 jobs:
@@ -64,6 +69,7 @@ jobs:
         working-directory: ${{ runner.temp }}/packages
         run: sha256sum --check SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         with:
           name: withings-local-${{ github.sha }}
           path: ${{ runner.temp }}/packages/
