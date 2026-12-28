@@ -71,7 +71,9 @@ def initial():
 
 def check_state(state):
     require(
-        isinstance(state, dict) and state.keys() == {"profiles", "backups", "revision"}
+        isinstance(state, dict)
+        and state.keys() - {"review_required"} == {"profiles", "backups", "revision"}
+        and state.get("review_required", True) is True
     )
     require(isinstance(state["revision"], str) and isinstance(state["backups"], list))
     validate_profiles(state["profiles"])
@@ -111,7 +113,7 @@ def snapshot(state, kind):
     )
 
 
-def transition(current, request):
+def transition(current, request, *, scale_backup=None):
     """Apply one revision-checked operation. Callers persist before publishing."""
     require(request.get("revision") == current["revision"], "stale")
     state = deepcopy(current)
@@ -127,10 +129,12 @@ def transition(current, request):
         state["backups"].remove(target)
     else:
         if action == "restore":
-            target = next(
-                (b for b in state["backups"] if b["id"] == request.get("target")), None
-            )
-            require(target is not None)
+            # Never persist the protected snapshot among removable HA drafts.
+            source = state["backups"]
+            if scale_backup:
+                source = [scale_backup, *source]
+            target = next((b for b in source if b["id"] == request.get("target")), None)
+            require(target is not None, "stale")
             changed = validate_profiles(target["profiles"])
         elif action == "import":
             doc = request.get("data")
@@ -164,5 +168,7 @@ def transition(current, request):
             return current
         snapshot(state, "auto")
         state["profiles"] = changed
+        if action in ("delete", "restore", "import"):
+            state["review_required"] = True
     state["revision"] = uuid4().hex
     return state

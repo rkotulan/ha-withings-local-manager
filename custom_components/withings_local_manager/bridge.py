@@ -4,6 +4,7 @@ import json
 import re
 import time
 from copy import deepcopy
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,6 +14,52 @@ from homeassistant.helpers.storage import Store
 from .const import DOMAIN
 from .model import Invalid, require, validate_profiles
 from .roster import build, encode, summary
+
+STATUS_QUERIES = ("status_v2", "status_v3", "status_v4")
+ADDRESS = re.compile(r"(?:[a-f0-9]{2}:){5}[a-f0-9]{2}", re.IGNORECASE)
+
+
+def decode_info(value):
+    """Only protocol 1 is supported. Firmware patch versions may differ."""
+    parts = value.split("|")
+    require(len(parts) == 7, "incompatible")
+    protocol, version, model, history, address, identity, ids = parts
+    require(
+        protocol == "1" and model == "WBS13" and history in ("0", "1"), "incompatible"
+    )
+    require(
+        re.fullmatch(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}", version), "incompatible"
+    )
+    require(
+        ADDRESS.fullmatch(address) and (not identity or ADDRESS.fullmatch(identity)),
+        "incompatible",
+    )
+    users = [] if ids == "learn" and history == "1" else ids.split(",")
+    require(
+        len(users) <= 8
+        and all(
+            re.fullmatch("[1-9][0-9]{0,9}", i) and int(i) < 0xFFFFFFFF for i in users
+        ),
+        "incompatible",
+    )
+    require(len(set(users)) == len(users), "incompatible")
+    return {
+        "version": version,
+        "address": address.upper(),
+        "identity": identity.upper(),
+        "users": sorted(map(int, users)),
+        "history": history == "1",
+    }
+
+
+ACTIVE = (
+    "queued",
+    "retry",
+    "sending",
+    "profiles_queued",
+    "profiles_received",
+    "screens_retry",
+)
 
 
 async def persist(store, data):
@@ -25,6 +72,10 @@ def seed(path):
     if not path.is_file():
         return None
     content = json.loads(path.read_text(encoding="utf-8-sig"))
+    return link_data(content)
+
+
+def link_data(content):
     require(re.fullmatch(r"[a-z0-9-]+", content["node"]))
     require(re.fullmatch(r"[a-f0-9]{64}", content["access"]))
     base = content["base"]
@@ -69,32 +120,42 @@ class Bridge:
         self.store = store
         self.data = data
         self.preview = None
+        self.changed = None
+        self.info = None
+        self.compatibility = "unknown"
 
     async def commit(self, data):
         await persist(self.store, data)
+        previous = self.data["base"]
         self.data = data
+        if self.changed and previous != data["base"]:
+            self.changed()
+
+    def encrypted_peer(self):
+        """Use only the linked ESPHome node with a single encrypted service."""
+        peers = []
+        for entry in self.hass.config_entries.async_loaded_entries("esphome"):
+            node = entry.runtime_data
+            if (
+                not node.available
+                or getattr(node.device_info, "name", None) != self.data["node"]
+            ):
+                continue
+            if not entry.data.get("noise_psk"):
+                continue
+            peers.extend(
+                (node.client, s, entry.data["noise_psk"])
+                for s in node.services.values()
+                if s.name == "wlm_control"
+            )
+        require(len(peers) == 1, "proxy")
+        return peers[0]
 
     async def call(self, op, ticket="", payload=""):
         # Use the already connected, encrypted ESPHome client. Never put personal
         # settings or the display PIN in service events, entity states or traces.
         try:
-            peers = []
-            for entry in self.hass.config_entries.async_loaded_entries("esphome"):
-                node = entry.runtime_data
-                if (
-                    not node.available
-                    or getattr(node.device_info, "name", None) != self.data["node"]
-                ):
-                    continue
-                if not entry.data.get("noise_psk"):
-                    continue
-                peers.extend(
-                    (node.client, s)
-                    for s in node.services.values()
-                    if s.name == "wlm_control"
-                )
-            require(len(peers) == 1, "proxy")
-            client, service = peers[0]
+            client, service, _ = self.encrypted_peer()
             args = {
                 "access_code": self.data["access"],
                 "operation": op,
@@ -106,27 +167,220 @@ class Bridge:
             )
             require(response.success, "proxy")
             value = json.loads(response.response_data)["result"]
-            if op == "queue" and value == "rejected":
+            require(value != "denied", "proxy")
+            if op in (
+                "history",
+                "history_ack",
+                "diagnostics",
+                "scale_status",
+                "key_status",
+                "key_save",
+                "history_members",
+                "info",
+                "learn_start",
+                "learn_read",
+                "learn_stop",
+            ):
+                require(isinstance(value, str) and len(value) <= 2048, "proxy")
+                return None if value == "rejected" else value
+            if op in STATUS_QUERIES and value == "rejected":
+                # Older firmware (including the read-only trial) only knows status.
+                return None
+            if op in ("queue", "screens", "profiles") and value == "rejected":
                 return [ticket, "rejected", "idle"]
+            if op.startswith("inspect_") and value == "rejected":
+                raise Invalid("proxy")
+            if value in ("busy", "no_pin", "rejected"):
+                raise Invalid("pin" if value == "no_pin" else "pending")
             result = value.split("|")
-            require(len(result) == 3, "proxy")
+            require(len(result) == (5 if op in STATUS_QUERIES else 3), "proxy")
             return result
+        except Invalid:
+            raise
         except Exception:  # noqa: BLE001 - shield transport failures containing private request data
             raise Invalid("proxy") from None
+
+    async def check_version(self):
+        try:
+            payload = await self.call("info")
+        except Invalid:
+            self.compatibility = "offline"
+            raise
+        self.compatibility = "incompatible"
+        self.info = None
+        pinned = self.data.get("scale_address")
+        if payload is None:
+            require(not pinned and not self.data.get("local_only"), "incompatible")
+            self.compatibility = "legacy"
+            return
+        info = decode_info(payload)
+        learning = not info["users"]
+        require(learning == self.data.get("local_only", False), "incompatible")
+        # A later profile edit can move a compiled ID to the archive. A foreign
+        # ID must never receive this household's routing table.
+        known = {u["id"] for u in self.data["base"]["users"]}
+        known.update(u["id"] for _, u in self.data["archive"].values())
+        require(set(info["users"]) <= known, "roster")
+        require(not pinned or info["address"] == pinned, "wrong_scale")
+        require(
+            "scale_identity" not in self.data
+            or self.data["scale_identity"] == info["identity"],
+            "wrong_scale",
+        )
+        self.info = info
+        self.compatibility = "compatible"
+
+    async def permissions(self):
+        await self.check_version()
+        response = await self.call("status_v4")
+        require(not self.info or response is not None, "incompatible")
+        self.profile_queue = response is not None
+        if response is None:
+            response = await self.call("status_v3")
+        durable = response is not None
+        if not durable:
+            response = await self.call("status_v2")
+        if response is None:
+            return await self.call("status"), False, "none", False
+        require(
+            response[3] in ("0", "1")
+            and response[4] in ("none", "screens", "profiles"),
+            "proxy",
+        )
+        require(
+            not self.data.get("local_only") or response[4] == "none", "incompatible"
+        )
+        return response[:3], response[3] == "1", response[4], durable
+
+    @property
+    def scale_backup(self):
+        """Project the protected pre-write copy into the local backup list."""
+        profiles = self.data.get("profile_backup")
+        if not profiles or self.data["pending"]:
+            return None
+        # Older backups have no creation time. Don't infer one from a weigh-in.
+        created = self.data.get("profile_backup_at")
+        return {
+            "id": "scale-" + (created or "legacy"),
+            "created": created,
+            "kind": "scale",
+            "profiles": profiles,
+        }
+
+    @property
+    def queued_screens(self):
+        return (self.data["pending"] or {}).get("durable") is True
+
+    @property
+    def monitoring(self):
+        return self.queued_screens or (self.data["pending"] or {}).get("roster") is True
+
+    def can_review_interrupted(self, result):
+        """Only the same approved roster can recover an ambiguous write."""
+        pending = self.data["pending"]
+        if not self.profile_queue or not pending or not pending.get("roster"):
+            return False
+        ticket, status, _ = result
+        if not ticket and status == "idle":
+            return True
+        return ticket == pending["ticket"] and (
+            status == "uncertain"
+            or (
+                pending.get("recovery")
+                and status in ("cancelled", "mismatch", "rejected")
+            )
+        )
+
+    async def restore(self, result, writes, durable):
+        """Recover an interrupted handoff or proxy reboot using the approved snapshot."""
+        pending = self.data["pending"]
+        ticket, status, pair = result
+        if not self.queued_screens or ticket == pending["ticket"]:
+            return result
+        if not durable or writes == "none" or pair in ("pin", "pairing", "verifying"):
+            return result
+        if not ((not ticket and status == "idle") or ticket == pending["prior"]):
+            return result
+        if status == "sending":
+            return result
+        # A stale status cannot overwrite a newer job. The proxy compares the
+        # expected ticket before accepting a complete, validated screen list.
+        wire = encode(pending["base"], False)
+        reply = await self.call("screens", pending["ticket"], ticket + "|" + wire)
+        if reply[1] == "rejected":
+            # The previous job may have started while HA saved the new one.
+            # Keep the new snapshot until the old one leaves the sending state.
+            current, _, _, _ = await self.permissions()
+            if current[0] != ticket or current[1] == "sending":
+                return current
+        return reply
+
+    async def refresh(self):
+        """Run independently of the panel. Never re-arm legacy or profile jobs."""
+        if self.monitoring:
+            result, _, writes, durable = await self.permissions()
+            await self.reconcile(await self.restore(result, writes, durable))
 
     async def reconcile(self, result):
         ticket, status, _ = result
         pending = self.data["pending"]
         if not pending:
             return self.data["last"]
+        if (
+            pending.get("roster")
+            and pending.get("received")
+            and not ticket
+            and status == "idle"
+        ):
+            # A reboot discarded the RAM queue. HA already observed the first
+            # ACK, so the only outstanding group is the screen list.
+            ticket, status = pending["ticket"], "partial"
         if pending["ticket"] != ticket:
+            if (
+                self.queued_screens
+                and ticket == pending["prior"]
+                and status == "sending"
+            ):
+                return "handoff"
             return "uncertain"
-        if status in ("queued", "sending"):
+        if status in ACTIVE:
+            if (
+                pending.get("roster")
+                and not pending.get("received")
+                and status in ("profiles_received", "screens_retry")
+            ):
+                link = deepcopy(self.data)
+                link["pending"]["received"] = True
+                await self.commit(link)
             return status
-        if status not in ("ack", "cancelled", "expired", "mismatch", "rejected"):
+        if pending.get("recovery") and status not in ("ack", "partial"):
+            # Cancelling a retry does not resolve the original delivery.
+            return "uncertain"
+        if status == "uncertain" and self.queued_screens:
+            # An unexpected protocol reply differs from a silent disconnect.
+            # Do not let a later proxy reboot turn it back into a retry.
+            link = deepcopy(self.data)
+            link["pending"]["durable"] = False
+            await self.commit(link)
+            return "uncertain"
+        if status == "partial" and not pending.get("roster"):
+            return "uncertain"
+        if status not in (
+            "ack",
+            "partial",
+            "cancelled",
+            "stopped",
+            "expired",
+            "mismatch",
+            "rejected",
+            "refused",
+        ):
             return "uncertain"
         link = deepcopy(self.data)
-        if status == "ack":
+        if status in ("ack", "partial"):
+            # Only command 269 was acknowledged in a partial transfer. Keep
+            # those stable IDs, but require a new review for command 1292.
+            link["screens_unconfirmed"] = status == "partial"
             old = link["base"]
             link["previous"] = old
             link["base"] = pending["base"]
@@ -140,73 +394,345 @@ class Bridge:
         await self.commit(link)
         return status
 
+    async def profile_status(self, state):
+        """Describe only the current draft. An old ACK cannot confirm new edits."""
+        if self.data.get("local_only"):
+            return {"status": "local"}
+        view = await self.handle(state, {"action": "status"})
+        pending = self.data["pending"]
+        base = self.data["base"]["profiles"]
+        target = pending["base"]["profiles"] if pending else base
+        profiles = state["profiles"]
+        status = view["status"]
+        if not pending and not view["screens_unconfirmed"]:
+            if profiles != base and status in ("seed", "ack", "cancelled"):
+                status = "draft"
+            elif profiles == base and status == "cancelled":
+                status = "unchanged"
+        # A local delete/import/restore must never hitch a ride on a later save.
+        # A single older draft can be submitted by opening that exact profile.
+        eligible = []
+        writes = view["writes"]
+        ready = (
+            self.profile_queue
+            and writes != "none"
+            and not self.data.get("screens_unconfirmed")
+            and view["pair"] not in ("pin", "pairing", "verifying")
+            and (not pending or status in ("profiles_queued", "queued", "retry"))
+            and not (pending or {}).get("recovery")
+        )
+        if ready and profiles == target:
+            eligible = [p["id"] for p in profiles]
+            if writes == "profiles":
+                eligible.append("add")
+        elif ready and not state.get("review_required"):
+            for i, p in enumerate(profiles):
+                if (
+                    i < len(target)
+                    and p["id"] == target[i]["id"]
+                    and profiles[:i] + [target[i]] + profiles[i + 1 :] == target
+                ) or (
+                    writes == "profiles"
+                    and i == len(target)
+                    and profiles[:-1] == target
+                ):
+                    eligible.append(p["id"])
+
+        def member_status(profile):
+            if profile not in target:
+                if not pending and status in (
+                    "expired",
+                    "rejected",
+                    "mismatch",
+                    "refused",
+                ):
+                    return status
+                return "draft"
+            if profile not in base or self.data.get("screens_unconfirmed"):
+                return status
+            if self.data["last"] in ("ack", "seed"):
+                return self.data["last"]
+            return "unchanged"
+
+        return {
+            "status": status,
+            "writes": writes,
+            "eligible": eligible,
+            "pending": bool(pending),
+            "draft": profiles != target,
+            "members": {p["id"]: member_status(p) for p in profiles},
+        }
+
+    async def prepare_save(self, current, new, msg):
+        """Validate before storing an edit or touching a waiting job."""
+        info = await self.profile_status(current)
+        key = "add" if msg["action"] == "add" else msg["target"]
+        require(key in info.get("eligible", []), "pending")
+        pending = self.data["pending"]
+        target = (pending or self.data)["base"]["profiles"]
+        if new["profiles"] == target:
+            return False
+        mode, plan = build(
+            self.data["base"],
+            new["profiles"],
+            self.hass.config.time_zone,
+            int(time.time()),
+            self.data["archive"],
+        )
+        require(not summary(self.data["base"], new["profiles"])["removed"], "removal")
+        require(info["writes"] in ("profiles", mode) or mode == "same", "disabled")
+        encode(plan, mode == "profiles")
+        return True
+
+    async def queue_save(self, state):
+        """Use the same revision, permissions and device checks as manual sends."""
+        self.preview = None
+        pending = self.data["pending"]
+        revision = state["revision"]
+        replace_screens = (
+            self.queued_screens
+            and all(
+                {**p, "screens": []} == {**b, "screens": []}
+                for p, b in zip(state["profiles"], self.data["base"]["profiles"])
+            )
+            and len(state["profiles"]) == len(self.data["base"]["profiles"])
+        )
+        if pending and not replace_screens:
+            # The proxy compares tickets and refuses to cancel a started job.
+            # Do not replace it until cancellation of this exact job is certain.
+            result = await self.handle(
+                state,
+                {"action": "cancel", "revision": revision, "target": pending["ticket"]},
+            )
+            require(result["status"] in ("cancelled", "stopped"), "pending")
+        if not replace_screens and state["profiles"] == self.data["base"]["profiles"]:
+            return
+        preview = await self.handle(state, {"action": "preview", "revision": revision})
+        require(
+            not preview["recovery"] and not preview["changes"]["removed"], "pending"
+        )
+        await self.handle(
+            state,
+            {
+                "action": "send",
+                "revision": revision,
+                "target": preview["token"],
+                "confirmed": True,
+            },
+        )
+
     async def handle(self, state, message):
         action = message["action"]
         pending = self.data["pending"]
         profiles = state["profiles"]
         if action != "status":
             require(message.get("revision") == state["revision"], "stale")
+        if self.data.get("local_only"):
+            require(action in ("status", "pair", "stop_pair", "pin"), "disabled")
         if action == "pin":
             pin = message.get("pin", "")
             require(re.fullmatch("[0-9]{6}", pin), "pin")
-            result = await self.call("pin", payload=pin)
-        elif action == "pair":
-            require(not pending, "pending")
-            result = await self.call("pair")
-        elif action == "cancel":
-            require(pending and pending["ticket"] == message.get("target"), "stale")
-            result = await self.call("cancel", pending["ticket"])
-        elif action == "send":
+        if action == "send":
             preview, self.preview = self.preview, None
             require(
-                not pending
-                and preview
+                preview
+                and preview["replaces"] == (pending or {}).get("ticket")
                 and preview["id"] == message.get("target")
                 and preview["revision"] == state["revision"]
                 and preview["until"] > time.monotonic(),
                 "stale",
             )
             require(message.get("confirmed") is True, "invalid")
+            require(
+                not preview["removes"] or message.get("confirm_removal") is True,
+                "removal",
+            )
+            require(
+                not preview["recovery"] or message.get("confirm_recovery") is True,
+                "recovery",
+            )
+        result, can_pair, writes, durable = await self.permissions()
+        pairing = result[2] in ("pin", "pairing", "verifying")
+        if action in ("pin", "pair", "stop_pair"):
+            require(can_pair, "disabled")
+            require(not pending, "pending")
+            self.preview = None
+            if action == "pin":
+                require(result[2] == "pin", "pin")
+                result = await self.call("pin", payload=pin)
+            elif action == "stop_pair":
+                require(result[2] in ("pin", "pairing"), "stale")
+                result = await self.call("stop_pair")
+            else:
+                require(not pairing, "pending")
+                result = await self.call("pair")
+        elif action == "cancel":
+            require(pending and pending["ticket"] == message.get("target"), "stale")
+            if self.queued_screens and result[:2] == ["", "idle"]:
+                # Proxy lost its RAM queue. Do not restore it during cancellation.
+                result = [pending["ticket"], "stopped", result[2]]
+            else:
+                result = await self.call("cancel", pending["ticket"])
+        elif action == "send":
+            require(not pairing and result[1] != "sending", "pending")
+            if preview["recovery"]:
+                require(
+                    self.can_review_interrupted(result)
+                    and pending["base"] == preview["base"],
+                    "stale",
+                )
+            elif pending:
+                require(
+                    self.queued_screens
+                    and pending["ticket"] == result[0]
+                    and result[1] in ("queued", "retry"),
+                    "stale",
+                )
+            else:
+                require(result[1] not in ACTIVE, "pending")
+            require(writes in ("profiles", preview["mode"]), "disabled")
+            if preview["mode"] == "profiles":
+                require(
+                    preview["v4"] == self.profile_queue
+                    and preview["prior"] == result[0],
+                    "stale",
+                )
+            require(
+                preview["durable"] == (durable and preview["mode"] == "screens"),
+                "stale",
+            )
             ticket = preview["id"]
-            # A crash or transport timeout leaves a recoverable record. Never retry
-            # automatically, including after a proxy reboot with no matching ticket.
+            # Commit before the first network write. A subsequent draft edit
+            # must never change the contents of an already approved transfer.
             link = deepcopy(self.data)
             link["pending"] = {"ticket": ticket, "base": preview["base"]}
+            if preview["durable"]:
+                link["pending"].update(durable=True, prior=result[0])
+            if preview["mode"] == "profiles":
+                # Persist the last known list before any service call. The
+                # panel can restore this as a draft without touching the scale.
+                link["profile_backup"] = deepcopy(link["base"]["profiles"])
+                link["profile_backup_at"] = datetime.now(UTC).isoformat()
+                if preview["v4"]:
+                    link["pending"]["roster"] = True
+                    if preview["recovery"]:
+                        link["pending"]["recovery"] = True
             await self.commit(link)
-            result = await self.call("queue", ticket, preview["wire"])
-        else:
-            result = await self.call("status")
+            if preview["durable"]:
+                result = await self.restore(result, writes, durable)
+            elif link["pending"].get("roster"):
+                result = await self.call(
+                    "profiles", ticket, result[0] + "|" + preview["wire"]
+                )
+                if result[1] == "rejected" and preview["recovery"]:
+                    link = deepcopy(self.data)
+                    link["pending"] = pending
+                    await self.commit(link)
+                    raise Invalid("pending")
+            else:
+                result = await self.call("queue", ticket, preview["wire"])
+        elif action in ("status", "preview"):
+            result = await self.restore(result, writes, durable)
         status = await self.reconcile(result)
         base = self.data["base"]
-        changes = summary(base, profiles)
+        pending = self.data["pending"]
+        recovery = bool(
+            status == "uncertain"
+            and writes == "profiles"
+            and self.can_review_interrupted(result)
+        )
+        if recovery:
+            # Review the saved snapshot even if someone edited the local draft.
+            profiles = pending["base"]["profiles"]
+        replace = durable and self.queued_screens and status in ("queued", "retry")
+        comparison = pending["base"] if replace else base
+        changes = summary(comparison, profiles)
+        incomplete = self.data.get("screens_unconfirmed", False) and not pending
+        screens_only = [
+            {k: v for k, v in p.items() if k != "screens"} for p in profiles
+        ] == [{k: v for k, v in p.items() if k != "screens"} for p in base["profiles"]]
         view = {
             "node": self.data["node"],
+            "compatibility": self.compatibility,
+            "firmware": (self.info or {}).get("version"),
             "pair": result[2],
+            "can_pair": can_pair,
+            "writes": writes,
+            "screens_only": screens_only,
+            "durable": self.queued_screens if pending else durable and screens_only,
+            "replace": replace and screens_only,
             "status": status,
             "ticket": (self.data["pending"] or {}).get("ticket", ""),
             "changes": changes,
-            "changed": profiles != base["profiles"],
+            "changed": incomplete or profiles != comparison["profiles"],
+            "screens_unconfirmed": incomplete,
+            "recovery": recovery,
         }
+        if not pending and action != "preview" and self.data.get("profile_backup"):
+            view["profile_backup"] = self.data["profile_backup"]
         if action == "preview":
             require(
-                not self.data["pending"] and result[2] not in ("pin", "pairing"),
+                not pairing
+                and (
+                    (not pending and result[1] not in ACTIVE)
+                    or (replace and screens_only)
+                    or recovery
+                ),
                 "pending",
             )
-            mode, plan = build(
-                base,
-                profiles,
-                self.hass.config.time_zone,
-                int(time.time()),
-                self.data["archive"],
-            )
+            if recovery:
+                # Rebuilding would allocate new device IDs for added users.
+                mode, plan = "profiles", pending["base"]
+                view["review_profiles"] = profiles
+            else:
+                mode, plan = build(
+                    comparison,
+                    profiles,
+                    self.hass.config.time_zone,
+                    int(time.time()),
+                    self.data["archive"],
+                )
+            if mode == "same" and incomplete:
+                mode = "screens"
             require(mode != "same", "same")
+            require(not pending or recovery or mode == "screens", "pending")
+            require(writes in ("profiles", mode), "disabled")
             token = uuid4().hex
             self.preview = {
                 "revision": state["revision"],
+                "removes": bool(changes["removed"]),
+                "recovery": recovery,
+                "v4": self.profile_queue,
+                "prior": result[0],
+                "mode": mode,
+                "replaces": (pending or {}).get("ticket"),
+                "durable": durable and mode == "screens",
                 "base": plan,
                 "id": token,
                 "wire": encode(plan, mode == "profiles"),
                 "until": time.monotonic() + 120,
             }
-            view.update(mode=mode, token=token)
+            # Never expose numeric device IDs or the serialized payload.
+            view.update(
+                mode=mode, token=token, names=[u.get("fn", "") for u in plan["users"]]
+            )
+            if mode == "profiles":
+                before = {p["id"]: p for p in comparison["profiles"]}
+                view["profile_queue"] = self.profile_queue
+                view["old_values"] = [
+                    {
+                        k: old[k]
+                        for k in (
+                            "name",
+                            "initials",
+                            "height_cm",
+                            "weight_kg",
+                            "birth_date",
+                            "sex",
+                        )
+                        if old and old[k] != p[k]
+                    }
+                    for p in profiles
+                    for old in [before.get(p["id"])]
+                ]
         return view

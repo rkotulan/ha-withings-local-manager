@@ -9,6 +9,10 @@ node_modules/
 secrets.*
 *backup*.json
 .storage/
+.esphome/
+*.elf
+*.pcap*
+*_bootstrap.json
 .env*
 playwright-report/
 test-results/
