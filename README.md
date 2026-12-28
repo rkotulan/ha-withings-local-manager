@@ -1,160 +1,78 @@
 # Withings Local Manager
 
-Manage Withings Body Smart (WBS13) profile plans, screen preferences and local backups in a Home Assistant administrator panel. The panel follows the Home Assistant user language and switches between Czech and English without discarding open edits. Other languages fall back to English. [Český návod](README.cs.md)
+[Český návod](README.cs.md) · [ESPHome](esphome/README.md) · [Release notes](CHANGELOG.md) · [MIT](LICENSE)
 
-**Development version 0.15.0 (M23)** lets administrators enter an existing scale association key in the panel. For local editing and backups, [install the manager](#install-through-marketplace-or-hacs). Connecting to a scale also requires an ESP32 with the `body_smart` and `withings_manager` components.
+Read a Withings Body Smart **WBS13** over Bluetooth with an ESP32. Keep measurements, profile drafts and backups in Home Assistant. The administrator panel supports English and Czech. For charts, install the optional [Body Composition Card](https://github.com/rkotulan/ha-body-composition-card).
 
-## Managed association key (M23)
+**Before you start** — Use an already activated scale and its existing **32-character association key**. The manager cannot retrieve this key or activate a new or reset scale. The six-digit Bluetooth PIN serves a different purpose. Keep a working installation intact. Once configured, measurements travel locally without a Withings login. The scale may still use its own Wi-Fi connection.
 
-Use an activated scale with a known key. This updates only the proxy. The manager cannot retrieve a key from the scale or activate a new unit. The six-digit Bluetooth PIN is separate.
+| What you have | What you can do |
+| --- | --- |
+| Home Assistant alone | Edit up to eight local profiles, screen order and JSON backups. |
+| Activated WBS13, key and dedicated ESP32 | Match existing users by weighing, collect readings and create sensors. This path leaves the scale roster and screens unchanged. |
+| The above plus a verified full connection backup for this scale | Restore the known device IDs and opt into screen or profile writes. Writes require scale firmware 1311. |
 
-1. Install the manager and both ESPHome components at 0.15.0. Select **Enter the scale key after linking in HA** in the YAML wizard or set `allow_key_update: true` under the existing `body_smart` block. Configure `api.encryption.key` and keep your manager access code.
-2. Omit `association_key` to keep that credential out of the compiled firmware. Leave it in place for a compiled fallback during migration. An authenticated stored value takes precedence. Flash the firmware once and link the node. With no key, the proxy waits for input.
-3. As an administrator, open HA (preferably over HTTPS) and select **Withings Local → Scale → Association key**. Enter the existing 32 printable ASCII characters without spaces. Confirm **Save to ESP32**. Wait for pairing, active connections and settings transfers to finish first. Subsequent key changes require no rebuild.
-4. A successful save means the ESP32 wrote and read back the record. Verify with a new weigh-in. To correct a typo, enter the right key again. This operation leaves profiles and pairing unchanged.
+![Three example profiles with different screen choices](docs/profiles-en.png)
 
-**Local HTTP** requires checking “I trust this network and want to continue over HTTP” for each attempt. The browser encrypts the key before sending it, but HTTP does not authenticate the page or server. Someone able to modify traffic could replace the page and capture what you type. Use HTTPS on shared or public networks. Encryption failures stop the transfer.
+<!-- ha-marketplace:exclude-start -->
+## Installation
 
-The manager processes the key briefly in HA memory and excludes it from storage and backups. The encrypted ESP32 record depends on the configured addresses and API key. Keep a safe copy to re-enter after changing these. Record encryption alone cannot protect against someone reading the whole firmware. [Storage details](esphome/README.md#managed-association-key-m23).
+1. As an administrator, open **Settings → Marketplace → ⋮ → Custom repositories → Add from link** with GitHub connected. Enter `https://github.com/rkotulan/ha-withings-local-manager`. In [HACS](https://www.hacs.xyz/docs/faq/custom_repositories/), use **Custom repositories → Integration**.
+2. Install **Withings Local Manager** and restart Home Assistant. For manual installation, place the contents of `custom_components/withings_local_manager` in `/config/custom_components/withings_local_manager/` before restarting. The directory must contain `manifest.json` directly.
+3. Open **Settings → Devices & services → Add integration → Withings Local Manager**. Confirm and open **Withings Local** in the sidebar. Refresh the browser if needed.
 
-## M15 connection guide
+<!-- ha-marketplace:exclude-end -->
 
-1. Open **Connection → Find scale** and wake Body Smart with a normal weigh-in. For up to one minute, the panel checks the advertisements already received by HA Bluetooth. If multiple scales appear, verify both addresses. Signal strength alone cannot identify your scale.
-2. For a new connection, choose **Use both addresses** to fill the BLE address (`mac_address`) and internal address (`device_address`) together. With an existing link, discovery only compares addresses. Advertisements with conflicting or missing identities or older than two minutes cannot be selected. Manual entry remains available.
-3. For a new setup, follow the instructions below for your backup type. If transfers already work, keep your current link, profiles and pairing. M15 uses the same history as M13.
-4. **Connection check** separates the ESPHome component version from the scale firmware. M15 can report a bond saved on the ESP32. Scale details become available after a normal connection. After reboot, wait for a connection and click **Refresh devices**. A saved bond and installation state 00 do not prove access to readings.
-5. With a mapped profile, click **Check new reading**, wait for the prompt and weigh once. Keep the panel open for up to five minutes. It shows the name and original time after HA saves a new measurement. Check the name against the initials shown on the scale. Restores, older readings, guests and duplicate transfers do not count as success. For troubleshooting open the **Scale** tab.
+## Connect an existing scale without a backup
 
-HA discovery and fresh reading checks also work with an M13 proxy. Bond, scale firmware and installation details require the M15 component. Discovery and verification never initiate pairing or activate a new scale.
+Use manager and ESPHome components **0.15.0** together. The example targets NodeMCU-32S, ESPHome 2026.12.2 and ESP-IDF 5.5.6. A generic Bluetooth proxy alone cannot run the scale client.
 
-## First connection without a backup
+1. In **Profiles**, add each existing user. Give them unique initials (1–3 letters A–Z or digits). Choose weight only for weight and time, or extra screens for additional sensors. The scale decides which readings are available.
+2. In **Connection → Find scale**, wake the scale by weighing. Discovery needs recent advertisements from HA Bluetooth. Check the identity, then **Use both addresses**. You can enter the Bluetooth and internal addresses manually. Signal strength alone cannot identify your scale.
+3. Open **Connect without a full backup**. Choose a new node name. Keep **GitHub · v0.15.0** and entry of the scale key in HA selected. For an unpublished or offline source, select **Local components folder** and copy `esphome/components` next to the YAML as `components`.
+4. Over HTTPS, use **Prepare keys for secrets.yaml**. Append the two generated entries to ESPHome's `secrets.yaml` alongside `wifi_ssid` and `wifi_password`. Clear clipboard history. Keep the node name unchanged. [Manual setup and example YAML](esphome/README.md#first-connection) are also available.
+5. **Download ESP32 YAML**, build and install it with ESPHome. Add the encrypted ESPHome device to HA using its API key. Refresh devices in the panel. Select the new node, verify the addresses, enter the value ending in `_wlm_access` from the secrets file and select **Connect for reading**.
+6. In **Scale → Association key**, enter the existing key (32 printable ASCII characters without spaces). Choose **Save to ESP32**. This changes only the proxy. The save confirms local storage. Verify access with an actual reading.
+7. For a new bond, turn off Bluetooth on nearby phones, keep the scale close, click **Scale → Pair scale**, then hold the scale button for about three seconds. Release at *Open Withings App*. Enter the six-digit display PIN in the panel. Skip this step if paired. Avoid a factory reset.
+8. In **Connection**, select one profile, choose **Wait for reading** and have only that person weigh within five minutes. Check the display initials, weight and time before confirming. Repeat per person. Save a private mapping backup and a separate history backup.
 
-Use an activated Body Smart that already recognizes the people weighing themselves. You need its existing 32-character association key. The display PIN is only for pairing. Leave working installations connected and do not reset your scale.
+Confirmed mappings use a snapshot of the draft. Later draft edits do not automatically change the mapping. Wait for the proxy to confirm profiles after reboot. Use **Check new reading** and verify a new weigh-in before relying on the setup.
 
-1. Create a local draft per person under **Profiles**. Select weight alone for weight and time only. Multiple screens enable additional available metrics. This mode leaves the users and display settings on the scale unchanged.
-2. Open HA as an administrator over HTTPS. In **Connection → Connect without a full backup**, choose a new dedicated node name and verify the scale address. The helper creates a manager access code and API key in the browser. Only the original compiled-key mode adds the association key as a third entry. Names are prefixed with the node name. The clipboard contains plaintext credentials. Clear it and its history after appending the entries to ESPHome's `secrets.yaml`. Alternatively, enter the required values directly in ESPHome using the downloaded YAML as a reference.
-3. Keep your existing `wifi_ssid` and `wifi_password`. Download the YAML, copy `esphome/components` beside it as `components` and install on a dedicated NodeMCU-32S. Add the encrypted ESPHome node to HA, refresh devices and check the node and address. Enter the code from the entry ending in `_wlm_access` and choose **Connect for reading**.
-4. In managed mode, save the association key first. Pair the new proxy under **Scale**. In **Connection**, select one person and choose **Wait for reading**. Have only that person weigh once within five minutes. Confirm the scale initials, weight and timestamp. Guest, ambiguous and already assigned readings stop the process. Repeat for each person.
-5. Download the private mapping backup. It restores read-only mappings for this scale. Back up history separately. Install [Body Composition Card](https://github.com/rkotulan/ha-body-composition-card) and paste the generated configuration into a manual card. The `managed: withings` option discovers accessible profiles automatically.
+## History and dashboard
 
-Mappings use a snapshot of the draft at confirmation. Later draft edits do not automatically change the mapping. HA stores confirmed mappings and measurements. The ESP32 holds pending readings in RAM and can lose unsent readings on restart. Wait for HA to restore routes after the node boots. Writing the complete scale roster and screen list requires the separate full-backup workflow.
+HA polls pending readings every 20 seconds. One profile and one original UTC second identify a reading. A repeat can fill missing metrics. In **Measurements**, you can reassign weight and time, including explicitly unassigned readings, and undo the correction. Body metrics stay with their original record. Recorder and the scale are unchanged.
 
-## Experimental installation check
+Install **Body Composition Card 0.3.0** and paste this into a manual dashboard card to show profiles accessible to the viewer.
 
-In **Connection → Check installation state without a scale key**, an administrator can prepare a separate ESP32 for a test WBS13 running firmware 1311. This path has only been tested in simulation. Leave any working scale connected and do not reset it. Bluetooth can store a bond on both devices. The display may show “Setup failed”.
+```yaml
+type: custom:body-composition-card
+managed: withings
+language: auto
+days: 7
+```
 
-1. Enter a new node name and the verified Bluetooth address of the test scale. Download the inspection YAML. Copy `esphome/components` beside it as `components`. Supply Wi-Fi, encrypted API and manager credentials in `secrets.yaml` as described below. Omit the scale key and members.
-2. Add the separate ESPHome node to HA, refresh devices and re-enter its name, address and manager access code over a secure HA session. Confirm consent to bonding and start the check. When prompted, wake the test scale in pairing mode and enter any six-digit PIN in the panel. The check expires within 90 seconds. You can cancel before submitting the PIN.
-3. **01** means factory state. **00** means the device reports installation complete. A request for authentication, unsupported firmware or mismatched identity leaves the state undetermined. Retrieve the last result until the node restarts or another check starts.
+## Full connection backup and writes
 
-The check stops after the initial query. It cannot retrieve keys, create accounts or verify access to measurements. See [protocol notes and test coverage](esphome/protocol.md#installation-check).
+1. On a working full connection, finish pending edits and download the **Connection** backup. It contains device IDs, profiles, screens and archived members. Export measurements separately. A profile export or read-only mapping cannot reconstruct the full device list.
+2. On the new installation load a trusted connection backup for this scale in **Connection**. Generate the ESP32 YAML with the verified addresses. This path uses `wlm_access` and `api_encryption_key` without the node prefix. Start with read access. Enable pairing for an unpaired proxy. Install, select the node, confirm the scale and check the profile count. Enter the key and pair as above.
+3. For an existing link use **Replace proxy**. Wait for an empty queue, check the replacement, then disconnect the original and confirm within two minutes. Keep it disconnected. Review manual entity references after replacement.
+4. Only enable `allow_screens` or `allow_settings` after reviewing **every** member. The scale accepts the entire screen list or all profiles followed by all screens. HA compares against its last confirmed list. It cannot read the full current list. Changes from another app can be overwritten.
 
-## Scale management with a full connection backup
+**Save** can queue a permitted change until the next recognized weigh-in. A later save may replace a waiting change. **Save in HA** keeps a local draft. For deletions, imports and restores, review the list under **Scale** and confirm sending separately. Cancel outstanding jobs while connected before switching apps or removing the manager.
 
-Start with an activated Body Smart (WBS13), its association key and a verified connection backup. Ordinary profile exports and the display PIN cannot supply these. Without them, you can still manage local drafts. Do not reset the scale. This project does not retrieve keys or activate a factory-new scale.
+After a dropped screen transfer the proxy can retry on the next recognized reading. An uncertain profile write requires review. If profiles were acknowledged, only screens are retried. Check the physical display after delivery.
 
-1. If already linked, keep your current connection. In **Connection** download a connection backup when there are no pending edits. This contains confirmed profiles, device user IDs, screens and archived members. Keep it private. Back up measurements separately under **Measurements**. Ordinary profile backups restore drafts only.
-2. On a new installation, open **Connection** as an administrator. Use a secure HA session. Load a trusted connection backup or an existing bootstrap JSON. The wizard discards the original bootstrap access code. BLE discovery reads recent HA advertisements. A matching service is a candidate only. Check both the scale identity and the configured ESPHome node yourself.
-3. Open **Prepare YAML for a new ESP32** for a dedicated NodeMCU-32S. Choose a unique node name, verified BLE address and, if different, the verified internal address. Once tag `v0.15.0` is published, ESPHome can fetch the components from GitHub at build time. Until then choose the local source and copy `esphome/components` next to the YAML as `components`. The YAML contains member IDs. Keep your existing shared proxy configuration intact.
-4. In ESPHome's `secrets.yaml`, provide `wifi_ssid`, `wifi_password`, the encrypted API key `api_encryption_key`, a random 64-character lowercase hex manager access code `wlm_access` and, for compiled-key mode only, the existing 32-character `scale_association_key`. Start with read access. Enable manual pairing on an unbonded ESP32. Flash storage is optional. Compile and install the YAML in ESPHome, add the encrypted node to HA and refresh devices. Select the node, enter `wlm_access` and confirm the backup belongs to that scale. The wizard checks connectivity and, on M11, configured user IDs. It retains existing drafts and reloads the integration.
-5. Check the **Scale** tab. Only renew the bond when necessary. Start pairing manually, wake the scale in pairing mode and submit the display PIN in HA. No factory reset. A working association key and prior activation are still required. Test on hardware before relying on this experimental setup.
+![Profile editor with synthetic data](docs/profile-en.png)
 
-### Replacing a proxy
+## Recovery and privacy
 
-1. Check for pending settings and queued readings under **Scale**. Download the connection backup and history. Readings still held only on a failed ESP32 cannot be recovered from HA.
-2. In **Connection → Replace proxy**, prepare a differently named M11 node for the same scale with the confirmed IDs. Give it its own manager access code. Profile permissions include screen changes. Replacement does not send anything to the scale.
-3. Choose **Check replacement**. Review the addresses, firmware, permissions and profile count. Disconnect the original proxy, wait for HA to see it offline and confirm within two minutes. Repeat the check if the preview expires. Resolve any pending settings transaction first.
-4. Pair the new ESP32 and verify a weigh-in. HA keeps history and corrections. Legacy ESPHome sensors get new HA-native entities. Update manual references in dashboards and automations. Leave the old node disconnected.
-
-The manager checks protocol compatibility automatically. Older firmware without version reporting is labelled as legacy. Replacement requires a compatible M11 proxy. The old connection and its credential are saved privately in `.storage/withings_local_manager.previous_bridge`. Include this file when removing all data.
-
-## Measurements on M9
-
-With history enabled, HA sends confirmed numeric IDs and a detail flag to the proxy every 20 seconds. This does not initiate a connection to the scale. Wait for **Proxy profiles → Confirmed** before weighing. With persistence enabled these IDs and queued readings are stored in ESP32 NVS without added encryption. A pending queue drains before the roster changes.
-
-HA adds weight and time sensors for confirmed profiles without a legacy weight binding, plus eight body metrics for profiles with extra screens. Removed profiles become unavailable. Body Composition Card 0.3.0 supports opt-in discovery with `managed: withings`. Keep existing bindings to avoid duplicate entities.
-
-In **Measurements**, pick the original person or **Unassigned**, choose a destination and confirm. Undo on the original row. Only weight and time move. The scale, ESPHome states and Recorder remain untouched. Only explicit guest readings are collected. Ambiguous IDs are ignored. Export and restore cover the manager ledger, flags and corrections. Restore adds missing readings, preserves existing edits and rejects conflicting weights or unknown profiles. Keep the unencrypted file private.
-
-The [experimental ESPHome client](esphome/body-smart.example.yaml) implements BLE under MIT. It requires an activated scale and existing device credentials. Pairing and settings writes default to off. The panel treats older firmware without permission reporting as read-only. A private variant has read measurements and changed screen order on WBS13 firmware 1311. Pairing and M6 roster transfers still need hardware verification.
-
-## Transfer diagnostics on M8
-
-If enabling notifications fails before reading data (`notify error`), the proxy disconnects. It can reconnect once after 1.5 seconds if the same bonded scale advertises again. If the scale goes to sleep, the next weigh-in provides another opportunity. The previous error timestamp remains visible after a successful transfer.
-
-Open **Withings Local → Scale → Scale transfers** as an administrator. The panel refreshes every ten seconds while the Scale tab is open. **Check connection** refreshes immediately. M7 still supports history, but does not provide these counters.
-
-- **Bluetooth** shows the last observed signal, time, duration, phase, data groups, retries and final result. Counts start from proxy boot. Pairing is separate. A missed advertisement cannot increment the failure count. One successful session may include many old measurements and several read attempts.
-- **Home Assistant storage** shows queue depth, recovered entries, flash status and when HA saved or acknowledged a page. HA timestamps start with the integration session. A repeat can be acknowledged without another save. If a batch spans several polls, the new reading count applies to the most recent poll that changed history.
-- **Last failure** remains visible after a successful retry. If Bluetooth succeeds but the queue stays full, check the HA link, profile bindings and storage before pairing again.
-
-To keep pending measurements over proxy restarts, enable both `store_history` and `persist_history` under `body_smart`. Both default to false. This stores personal data on the ESP32. Read [queue storage and recovery](esphome/protocol.md#queue-storage-and-recovery) before enabling it. M8 has passed simulated reboot and HA Core tests and an ESP32 build. Physical power-loss testing is pending.
-
-## Measurement history on M7 and M8
-
-1. Link the manager and check the profile roster. Download the current profiles from the panel. Match each member's local 32-character `id` to the correct weight sensor. Create `withings_local_manager_history.json` in the HA config directory, using one entry per member. For example, `{"sensor.example_weight":"0123456789abcdef0123456789abcdef"}`. Keep this file private and update it if you change the assignment of a sensor.
-2. Reload the integration. Enable `store_history: true` under `body_smart` in M7 and install the firmware. This requires no setting or pairing permission. The proxy queues complete, assigned weigh-ins including configured metrics. HA polls every 20 seconds and stores measurements by profile and original UTC second. A repeat can fill missing metrics. Two readings in the same second for one member count as one.
-3. Use Body Composition Card 0.2.0 with `weight` and `measured_at`. Anyone with read permission for the mapped weight entity can see the last 32 days of weight and exclusion flags through the local history endpoint. Only administrators can change flags. Exclusions affect supported cards. They leave the scale, sensor states and Recorder intact.
-
-The private store `.storage/withings_local_manager.history` retains measurements and flags across restarts without automatic expiry. It is separate from panel exports. Include it and the mapping file in your backup or removal plan. For RAM-only queues or a failed checkpoint, recovery after a proxy reboot depends on the scale still returning the readings. A private M7 build recovered a delayed reading during a subsequent transfer on WBS13 firmware 1311.
-
-## Sending settings
-
-1. In **Profiles**, include birth date and sex for new members. On a connected `status_v4` proxy with profile writes enabled, **Save** backs up the draft and queues changes for the next recognized weigh-in. Saving again replaces a waiting job until transfer starts. Check progress beside each profile. Manager sensors appear after acknowledgement.
-2. **Save in HA** keeps the draft local. Screen-only access allows automatic delivery of screen-only edits. After deletion, backup restore or import, or when other unsent changes exist, open **Scale → Review changes** and use **Confirm and send** after checking the list.
-3. Screen edits replace the full screen list. Profile edits replace all users and screens. HA compares your draft with a local backup or the last acknowledged transfer. It cannot read the live roster. If another app changed the scale, check the list before saving. Verify the result on the display at the next weigh-in.
-
-### Waiting for a weigh-in
-
-On a proxy supporting `status_v3`, Home Assistant saves one approved screen list without a deadline. You can close the panel. A new confirmation replaces the waiting list. Draft edits alone leave it unchanged. After a proxy reboot, HA restores the queue at its next successful check. Cancel the waiting job while connected before using another app or removing the integration.
-
-A new reading from any mapped member triggers delivery. If the connection drops before acknowledgement, the proxy starts the entire list again at the next recognized weigh-in. Stopping retries cannot undo a previous attempt. Explicit scale errors and unexpected responses stop automatic retries.
-
-### Profiles on M6
-
-On a proxy with `allow_settings: true` and `status_v4`, review the previous and proposed values. Removing people requires a separate confirmation. HA saves the last known list before sending. Find it under **Backups → Before the last write to the scale**. The next profile write replaces this downloadable copy. It does not count towards either the automatic or manual backup limit.
-
-Choose **Restore** on any backup and confirm replacement of the draft. HA backs up the current draft before changing it, then shows the restored profiles. Measurement history is preserved. Sending the restored list requires separate approval on the **Scale** tab.
-
-The proxy holds the approved roster in RAM until a new mapped weigh-in. Close the panel at any time or cancel before delivery begins. Older firmware retains a three-minute window for profiles.
-
-- If the scale confirms profiles and the connection drops, only screens are retried. Stopping retries preserves the acknowledged profiles and allows another screen review.
-- If the profile acknowledgement is missing or the proxy reboots with an unknown outcome, no roster is replayed automatically. Check the scale. To retry, review and approve the original snapshot with its original device IDs. Newer draft edits stay in HA.
-
-### Pairing
-
-Use **Pair scale** only to re-establish pairing on a provisioned scale. Turn off phone Bluetooth. With the new client, start pairing in the panel first, then on the scale. Enter the displayed code in the panel when prompted. Factory provisioning is unsupported.
-
-## Install through Marketplace or HACS
-
-[Open the custom repository in HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=rkotulan&repository=ha-withings-local-manager&category=integration)
-
-1. In HACS, open **⋮ → Custom repositories**. Add `https://github.com/rkotulan/ha-withings-local-manager` as **Integration**.
-2. Download **Withings Local Manager** and restart Home Assistant.
-3. Go to **Settings → Devices & services → Add integration**. Select **Withings Local Manager** and confirm.
-4. Open **Withings Local** in the sidebar with an administrator account. Refresh the browser if needed.
-
-For manual installation, copy `custom_components/withings_local_manager` into the Home Assistant configuration directory under `custom_components/`, then follow steps 2–4 starting with the restart.
-
-## Use the manager
-
-- Create up to eight profiles with a display name, unique one-to-three-character initials, height and reference weight. Birth date and sex are optional. Local profile IDs are independent of device user IDs.
-- Keep weight first. Choose and reorder fat mass, muscle mass, visceral fat and heart rate, or select weight only. These preferences do not imply that a given scale or profile supports each measurement.
-- Before a profile change, import or restore, the manager saves the current list. It keeps the 20 most recent automatic snapshots and up to 10 manual snapshots. A stale browser session must reload before editing.
-- Download the current list or a snapshot as JSON. Import and restore replace **all local profiles** after confirmation. The file contains profiles and screen order only. Import accepts the manager's own `withings-local-manager/1` format. A device backup or a Home Assistant system backup uses a different format.
-
-![Profile editor in English](docs/profile-en.png)
-
-## Privacy and removal
-
-Administrators can view all profiles. The integration keeps the roster and snapshots in the Home Assistant config directory under `.storage/withings_local_manager`. A linked installation also keeps a private device roster and management credential in .storage/withings_local_manager.bridge. Protect Home Assistant backups and exported JSON files as personal data. Downloads are unencrypted. Never include a real backup in a public issue.
-
-Removing the integration leaves its local data available for reinstallation. If flash recovery is enabled, let the proxy queue drain first. To remove the HA data, remove the integration, stop Home Assistant, and delete the manager store, its optional bridge and history stores, and the sensor mapping file. Separate exports and system backups remain.
+- **Backups** keeps 20 automatic and up to 10 manual snapshots. The separate pre-write copy is replaced at the next profile write. Restore replaces the whole local draft after saving the current one. History stays intact.
+- **Scale** shows Bluetooth attempts and the HA queue. A missed advertisement may leave no error. Check distance, phone connections and profile confirmation first. If readings remain queued, check HA connectivity before pairing again. The first-connection queue lives in RAM and loses unacknowledged data on reboot. [Flash storage and limits](esphome/README.md#measurement-queue).
+- Prefer HTTPS. Local HTTP requires consent on each attempt. A modified HTTP page could capture the key even though the browser encrypts it. HA briefly processes the key in memory and excludes it from manager exports. Keep an independent safe copy for changes to addresses or the ESPHome API key. [Key storage](esphome/README.md#managed-association-key).
+- Exports and HA stores contain private data. Limit entity access and protect backups. Removing the integration leaves local data in place. To erase it, drain the queue, remove the integration, stop HA and remove the relevant `.storage/withings_local_manager` files (including `.bridge`, `.previous_bridge` and `.history`) and any legacy `withings_local_manager_history.json` or bootstrap file. Exports, Recorder, device storage and system backups remain separate.
 
 ## Development
 
-- Run `python -m unittest discover -s tests` for the data model.
-- Run `python tests/panel_smoke.py` with Playwright and Chromium installed. Set `TEST_BROWSER=msedge` to use Edge.
-- Run `python tests/ha_smoke.py` with Home Assistant Core 2026.12.3 and its dependencies. The test uses a temporary configuration directory, the real Store and panel registry, and a simulated HTTP registration and WebSocket client.
+Run `python -m unittest discover -s tests`, then the [project checks](.github/workflows/checks.yml). With Python Playwright and Chromium installed, run `python tests/panel_smoke.py` and regenerate fictional previews with `python tests/preview.py`. The optional `tests/ha_smoke.py` exercises HA Core 2026.12.3 with temporary storage. See [ESPHome checks](esphome/README.md#development) for C++ tests and build instructions.
 
-This repository is an independent community project and is unaffiliated with Withings.
+Independent community project, unaffiliated with Withings. The public configuration still needs end-to-end testing on physical hardware.

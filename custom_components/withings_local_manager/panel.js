@@ -344,8 +344,8 @@ class WithingsManager extends HTMLElement {
     const t = this.t.bind(this);
     const labels = {
       legacy: t(
-        "Starší firmware bez čísla verze. Výměna vyžaduje novou proxy s M11.",
-        "Older firmware without a version report. Replacements need M11.",
+        "Starší firmware bez čísla verze. Výměna vyžaduje novou proxy s podporou výměny.",
+        "Older firmware without a version report. Choose a compatible replacement proxy.",
       ),
       compatible: t("Kompatibilní firmware", "Compatible firmware"),
       incompatible: t(
@@ -363,10 +363,10 @@ class WithingsManager extends HTMLElement {
   firmwareForm(info) {
     const t = this.t.bind(this);
     return `<details class="end"><summary>${t("Připravit YAML pro nový ESP32", "Prepare YAML for a new ESP32")}</summary>
-    <p class="hint">${t("Pro samostatný NodeMCU-32S. Připrav secrets.yaml, soubor vygeneruj a nahraj v ESPHome. Obsahuje ID členů. Zachovej původní konfiguraci sdílené proxy. Před vydáním v0.15.0 použij místní složku.", "For a standalone NodeMCU-32S. Prepare secrets.yaml, generate the file and install it in ESPHome. It contains member IDs. Preserve the existing shared proxy configuration. Use the local folder until v0.15.0 is published.")}</p>
+    <p class="hint">${t("Pro samostatný NodeMCU-32S. Připrav secrets.yaml, soubor vygeneruj a nahraj v ESPHome. Obsahuje ID členů. Zachovej původní konfiguraci sdílené proxy. Pro místní sestavení zkopíruj složku esphome/components vedle YAML.", "For a standalone NodeMCU-32S. Prepare secrets.yaml, generate the file and install it in ESPHome. It contains member IDs. Preserve the existing shared proxy configuration. For local builds, copy the esphome/components folder next to the YAML.")}</p>
     <div class="grid">
       <label>${t("Název nového uzlu", "New node name")}<input id="new-node" maxlength="31" value="${info.linked ? "body-smart-new" : "body-smart-lab"}"></label>
-      <label>${t("Zdroj komponent", "Component source")}<select id="component-source"><option value="local">${t("Místní složka components", "Local components folder")}</option><option value="github">GitHub · v0.15.0</option></select></label>
+      <label>${t("Zdroj komponent", "Component source")}<select id="component-source"><option value="local">${t("Místní složka components", "Local components folder")}</option><option value="github" selected>GitHub · v0.15.0</option></select></label>
       <label>${t("Bluetooth adresa váhy", "Scale Bluetooth address")}<input id="ble-address" value="${esc(info.address || "")}" placeholder="XX:XX:XX:XX:XX:XX" maxlength="17"></label>
       <label>${t("Ověřená interní adresa, jen pokud se liší", "Verified internal address, only if different")}<input id="scale-identity" value="${esc(info.identity || "")}" maxlength="17"></label>
     </div>
@@ -375,7 +375,7 @@ class WithingsManager extends HTMLElement {
       <option value="screens">${t("Čtení a změny obrazovek", "Read and edit screens")}</option>
       <option value="profiles">${t("Čtení, obrazovky a profily", "Read, edit screens and profiles")}</option>
     </select></label>
-    <p class="hint">${t("Zápisy vyžadují další potvrzení v HA. Oprávnění změníš novým sestavením firmwaru.", "Writes require separate confirmation in HA. Rebuild firmware to change permissions.")}</p>
+    <p class="hint">${t("S povoleným zápisem může Uložit zařadit změny do fronty pro další vážení. Oprávnění změníš novým sestavením firmwaru.", "With writes enabled, Save can queue changes for the next weigh-in. Rebuild firmware to change permissions.")}</p>
     ${this.keyOption("node-managed")}
     <label><input id="enable-pair" type="checkbox">${t("Povolit ruční párování v HA", "Allow manual pairing in HA")}</label><br>
     <label><input id="flash" type="checkbox">${t("Uchovat čekající měření při restartu ESP32", "Keep queued readings across ESP32 restarts")}</label>
@@ -383,7 +383,7 @@ class WithingsManager extends HTMLElement {
     ${button("setup-yaml", t("Stáhnout YAML", "Download YAML"))}</details>`;
   }
   keyOption(id) {
-    return `<label><input type="checkbox" id="${id}">${this.t("Zadat klíč váhy až po propojení v HA (Váha → Asociační klíč)", "Enter the scale key after linking in HA (Scale → Association key)")}</label><br>`;
+    return `<label><input type="checkbox" id="${id}" checked>${this.t("Zadat klíč váhy až po propojení v HA (Váha → Asociační klíč)", "Enter the scale key after linking in HA (Scale → Association key)")}</label><br>`;
   }
   firstForm(info) {
     const t = this.t.bind(this);
@@ -397,15 +397,15 @@ class WithingsManager extends HTMLElement {
       <label>${t("Název samostatného ESP32", "Dedicated ESP32 name")}<input id="start-node" maxlength="31" value="${node}"></label>
       <label>${t("Bluetooth adresa váhy", "Scale Bluetooth address")}<input id="start-address" maxlength="17" placeholder="XX:XX:XX:XX:XX:XX" value="${esc(info.address || this.roster?.address || "")}"></label>
       <label>${t("Interní adresa, jen pokud se liší", "Internal address, only if different")}<input id="start-identity" maxlength="17" value="${esc(info.identity || this.roster?.identity || "")}"></label>
-      <label>${t("Zdroj komponent", "Component source")}<select id="start-source"><option value="local">${t("Místní složka components", "Local components folder")}</option><option value="github">GitHub · v0.15.0</option></select></label>
+      <label>${t("Zdroj komponent", "Component source")}<select id="start-source"><option value="local">${t("Místní složka components", "Local components folder")}</option><option value="github" selected>GitHub · v0.15.0</option></select></label>
     </div>
-    <p class="hint">${t("Do vydání v0.15.0 zkopíruj esphome/components vedle YAML. Použij nový uzel NodeMCU-32S. V secrets.yaml ponech wifi_ssid a wifi_password. Další položky připrav níže.", "Until v0.15.0 ships, copy esphome/components next to the YAML. Use a new NodeMCU-32S node. Keep wifi_ssid and wifi_password in secrets.yaml and prepare the remaining entries below.")}</p>
+    <p class="hint">${t("Při výběru místního zdroje zkopíruj složku esphome/components vedle YAML. Použij nový uzel NodeMCU-32S. V secrets.yaml ponech wifi_ssid a wifi_password. Další položky připrav níže.", "For local builds, copy the esphome/components folder next to the YAML. Use a new NodeMCU-32S node. Keep wifi_ssid and wifi_password in secrets.yaml and prepare the remaining entries below.")}</p>
     ${this.keyOption("start-managed")}
     ${
       navigator.clipboard?.writeText
         ? `<details><summary>${t("Připravit klíče pro secrets.yaml", "Prepare keys for secrets.yaml")}</summary>
     <p class="hint">${t("Jen pro nový uzel. Kód správce a klíč API vzniknou v prohlížeči. Asociační klíč váhy zůstane mimo zprávy správce i stažený YAML. Zkopírované hodnoty vlož do secrets.yaml, nepřepisuj jiné klíče a vymaž schránku.", "For a new node only. Your browser creates the access code and API key. The scale key stays out of manager requests and downloaded YAML. Append the copied entries to secrets.yaml, keep other keys intact and clear the clipboard.")}</p>
-    <label>${t("Stávající asociační klíč váhy (32 znaků)", "Existing scale association key (32 characters)")}<input type="password" id="start-key" autocomplete="off"></label>
+    <label hidden>${t("Stávající asociační klíč váhy (32 znaků)", "Existing scale association key (32 characters)")}<input type="password" id="start-key" autocomplete="off"></label>
     <div class="end">${button("secret-copy", t("Vytvořit a zkopírovat položky", "Generate and copy entries"))}</div>
     <p id="secret-status" role="status"></p></details>`
         : `<p class="hint">${t("Pro přípravu klíčů otevři HA přes HTTPS s přístupem ke schránce. Jinak je vyplň přímo v ESPHome podle staženého YAML.", "To prepare credentials open HA over HTTPS with clipboard access, or supply them directly in ESPHome using the downloaded YAML.")}</p>`
@@ -929,8 +929,8 @@ class WithingsManager extends HTMLElement {
               "Scale status unavailable. Refresh devices.",
             )
           : t(
-              "Údaje o instalaci a párování poskytuje proxy od M15. Přenos lze ověřit i se starší proxy.",
-              "Installation and pairing details need M15 or later. You can still check a reading with an older proxy.",
+              "Údaje o instalaci a párování vyžadují firmware s podporou kontroly váhy. Přenos lze ověřit i se starší proxy.",
+              "Installation and pairing details require firmware with support for scale checks. You can still check a reading with an older proxy.",
             ),
       );
     else if (scale.installation === "factory")
@@ -1745,8 +1745,8 @@ class WithingsManager extends HTMLElement {
         ? t("Načítám diagnostiku…", "Loading diagnostics…")
         : data.state === "legacy"
           ? t(
-              "Diagnostika vyžaduje firmware M8.",
-              "Diagnostics requires M8 firmware.",
+              "Pro diagnostiku aktualizuj firmware proxy.",
+              "Update the proxy firmware to enable diagnostics.",
             )
           : data.state === "invalid"
             ? t("Neplatná odpověď proxy.", "Invalid proxy response.")
@@ -2095,7 +2095,7 @@ class WithingsManager extends HTMLElement {
     const source = dev.key_source;
     if (!source) return "";
     const labels = {
-      unsupported: t("Tato verze proxy nepodporuje změnu klíče. Nejprve nahraj firmware M23.", "Update the proxy to M23 to change the key."),
+      unsupported: t("Tato verze proxy nepodporuje změnu klíče. Nejprve nahraj firmware 0.15.0 nebo novější.", "Update the proxy to 0.15.0 or later to change the key."),
       disabled: t("V ESPHome povol allow_key_update a jednou nahraj firmware.", "Enable allow_key_update in ESPHome and install the firmware once."),
       missing: t("Klíč zatím chybí", "Key required"),
       firmware: t("Používá se klíč z firmwaru", "Using the firmware key"),

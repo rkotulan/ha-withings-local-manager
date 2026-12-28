@@ -88,7 +88,7 @@ def manage(msg):
                 msg["address"] == "02:00:00:00:00:01"
                 and msg["identity"] == "02:00:00:00:00:99"
             )
-            assert msg["node"] == "body-smart-start" and msg["source"] == "local"
+            assert msg["node"] == "body-smart-start" and msg["source"] == "github"
             assert "access" not in msg and "document" not in msg
             assert msg["managed_key"]
             return "body_smart:\n  learn_members: true\n"
@@ -493,6 +493,10 @@ with sync_playwright() as pw:
     click("use-scale")
     fits()
     page.get_by_text("Prepare keys for secrets.yaml", exact=True).click()
+    assert page.locator("#start-source").input_value() == "github"
+    assert page.locator("#start-managed").is_checked()
+    assert not page.locator("#start-key").is_visible()
+    page.locator("#start-managed").uncheck()
     page.locator("#start-key").fill("Z" * 32)
     click("secret-copy")
     page.get_by_text("Copied. Save", exact=False).wait_for()
@@ -568,6 +572,8 @@ with sync_playwright() as pw:
     assert page.locator("#scale-identity").input_value() == "02:00:00:00:00:99"
     page.locator("#setup-node").select_option("lab")
     page.get_by_text("Prepare YAML for a new ESP32", exact=True).click()
+    assert page.locator("#component-source").input_value() == "github"
+    assert page.locator("#node-managed").is_checked()
     assert page.locator("#writes").input_value() == "none"
     assert not page.locator("#enable-pair").is_checked()
     page.locator("#writes").select_option("screens")

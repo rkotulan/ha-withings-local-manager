@@ -50,7 +50,7 @@ api:
 
 body_smart:
   id: scale
-  # Enable after linking the HA manager 0.6.0+ to drain the queue.
+  # Enable after linking the HA manager to drain the queue.
   store_history: false
   # Optional pending measurements in ESP32 NVS. Requires store_history.
   persist_history: false
@@ -59,7 +59,7 @@ body_smart:
   allow_pairing: false
   allow_screens: false
   allow_settings: false
-  # For M23 entry in HA, use allow_key_update: true instead of the next line.
+  # For key entry in HA, use allow_key_update: true instead of the next line.
   # Keep both only if you also want a compiled fallback.
   association_key: !secret scale_association_key
   status: { name: "Scale link" }
