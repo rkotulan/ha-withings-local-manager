@@ -1,6 +1,6 @@
 # Withings Local Manager
 
-[Český návod](README.cs.md) · [ESPHome](esphome/README.md) · [Release notes](CHANGELOG.md) · [MIT](LICENSE)
+[Český návod](README.cs.md) · [ESPHome](esphome/README.md) · [Contributing](CONTRIBUTING.md) · [Release notes](CHANGELOG.md) · [MIT](LICENSE)
 
 Read a Withings Body Smart **WBS13** over Bluetooth with an ESP32. Keep measurements, profile drafts and backups in Home Assistant. The administrator panel supports English and Czech. For charts, install the optional [Body Composition Card](https://github.com/rkotulan/ha-body-composition-card).
 
@@ -73,9 +73,7 @@ After a dropped screen transfer the proxy can retry on the next recognized readi
 
 ## Development
 
-Use `develop` for ongoing work and open a pull request into `main` when ready. **Checks** runs tests and verifies the packages on pushes to either branch and on pull requests targeting them.
-
-After a successful push to `main` (including a merge) or a matching version tag, the workflow uploads an artifact named `withings-local-<commit>` with the two installation ZIPs and `SHA256SUMS.txt`. Extract the outer artifact before installing. The HA ZIP goes directly into `/config/custom_components/withings_local_manager/`. The ESPHome ZIP contains source and examples. To reproduce the packages from the current commit, run `python tools/package.py <new-directory>`. For a release, use the artifact from the matching `v` tag. The workflow does not publish releases.
+Open feature pull requests into `develop`. A merge into `main` triggers CI and produces downloadable packages. See [Development and releases](CONTRIBUTING.md) for the checks, version tags and manual publication steps.
 
 Run `python -m unittest discover -s tests`, then the [project checks](.github/workflows/checks.yml). With Python Playwright and Chromium installed, run `python tests/panel_smoke.py` and regenerate fictional previews with `python tests/preview.py`. The optional `tests/ha_smoke.py` exercises HA Core 2026.12.3 with temporary storage. See [ESPHome checks](esphome/README.md#development) for C++ tests and build instructions.
 

@@ -1,6 +1,6 @@
 # Withings Local Manager
 
-[English](README.md) · [ESPHome](esphome/README.md) · [Přehled změn](CHANGELOG.md) · [Licence MIT](LICENSE)
+[English](README.md) · [ESPHome](esphome/README.md) · [Vývoj a vydávání verzí](CONTRIBUTING.cs.md) · [Přehled změn](CHANGELOG.md) · [Licence MIT](LICENSE)
 
 Připoj váhu **Withings Body Smart WBS13** přes Bluetooth k ESP32. Home Assistant uloží měření, profily a zálohy. Panel správce je česky a anglicky. Pro grafy si můžeš přidat [Body Composition Card](https://github.com/rkotulan/ha-body-composition-card).
 
