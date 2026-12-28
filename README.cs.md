@@ -30,8 +30,8 @@ Použij správce a obě komponenty ESPHome ve verzi **0.15.0**. Příklad je př
 4. Přes HTTPS otevři **Připravit klíče pro secrets.yaml**. Vlož obě vygenerované položky do `secrets.yaml` v ESPHome, ponech `wifi_ssid` a `wifi_password`. Vymaž schránku i její historii. Název uzlu už neměň. [Ruční nastavení a ukázkový YAML](esphome/README.md#first-connection) jsou k dispozici i bez přístupu ke schránce.
 5. Zvol **Stáhnout YAML pro ESP32**, sestav a nahraj firmware v ESPHome. Přidej šifrovaný uzel ESPHome do HA pomocí klíče API. Ve správci obnov seznam zařízení, vyber nový uzel a ověř adresy. Zadej hodnotu položky končící na `_wlm_access` a zvol **Připojit pro čtení**.
 6. V **Váha → Asociační klíč** zadej stávající klíč váhy (32 tisknutelných znaků ASCII bez mezer). Potvrď **Uložit do ESP32**. Mění se pouze údaj v proxy. Úspěšné uložení ověří zápis do paměti. Správnost klíče prověří až vážení.
-7. Pokud proxy ještě není spárovaná, vypni Bluetooth na okolních telefonech. Dej váhu poblíž proxy, zvol **Váha → Spárovat váhu** a podrž tlačítko váhy asi tři sekundy. Při *Open Withings App* ho pusť. Šestimístný kód z displeje zadej do panelu. Už spárovanou proxy nepáruj znovu.
-8. V **Připojení** vyber profil a zvol **Čekat na vážení**. Do pěti minut se zváží jen tato osoba. Před potvrzením zkontroluj iniciály na displeji, hmotnost a čas. Opakuj pro ostatní. Stáhni zálohu přiřazení a zvlášť zálohu historie.
+7. Pokud proxy ještě není spárovaná, vypni Bluetooth na okolních telefonech. Dej váhu poblíž proxy, zvol **Váha → Párování Bluetooth → Spárovat váhu** a podrž tlačítko váhy asi tři sekundy. Při *Open Withings App* ho pusť. Šestimístný kód z displeje zadej do panelu. Už spárovanou proxy nepáruj znovu.
+8. Po propojení se samostatná záložka **Připojení** přesune pod **Váha → Nastavení připojení**. Tam vyber profil a zvol **Čekat na vážení**. Do pěti minut se zváží jen tato osoba. Před potvrzením zkontroluj iniciály na displeji, hmotnost a čas. Opakuj pro ostatní. Stáhni zálohu přiřazení a zvlášť zálohu historie.
 
 Přiřazení vychází z profilu v okamžiku potvrzení. Pozdější změny návrhu se do něj automaticky nepromítnou. Po restartu počkej na potvrzení profilů v proxy. Nakonec ověř nové vážení.
 
@@ -50,9 +50,9 @@ days: 7
 
 ## Úplná záloha připojení a zápis do váhy
 
-1. Na fungujícím úplném připojení dokonči čekající změny a v **Připojení** stáhni zálohu připojení. Obsahuje ID uživatelů váhy, profily, obrazovky i archivované členy. Historii stáhni zvlášť. Z běžné zálohy profilů ani z přiřazení pro čtení nelze obnovit celý seznam ve váze.
+1. Na fungujícím úplném připojení dokonči čekající změny a v nabídce **Váha → Nastavení připojení → Záloha připojení** stáhni soubor. Obsahuje ID uživatelů váhy, profily, obrazovky i archivované členy. Historii stáhni zvlášť. Z běžné zálohy profilů ani z přiřazení pro čtení nelze obnovit celý seznam ve váze.
 2. Na nové instalaci v **Připojení** načti ověřenou zálohu stejné váhy. Připrav YAML s ověřenými adresami. Tato varianta používá `wlm_access` a `api_encryption_key` bez předpony uzlu. Začni pouze čtením. Pro nový ESP32 povol párování. Po instalaci vyber uzel, zkontroluj váhu i počet profilů, zadej klíč a případně spáruj jako výše.
-3. U existujícího propojení použij **Vyměnit proxy**. Nech vyprázdnit frontu, ověř novou proxy, odpoj původní a do dvou minut potvrď výměnu. Starou proxy nech odpojenou. Zkontroluj ruční odkazy na entity.
+3. U existujícího propojení otevři **Váha → Nastavení připojení → Výměna proxy**. Nech vyprázdnit frontu, ověř novou proxy, odpoj původní a do dvou minut potvrď výměnu. Starou proxy nech odpojenou. Zkontroluj ruční odkazy na entity.
 4. Před povolením `allow_screens` nebo `allow_settings` zkontroluj **všechny** členy. Váha přijímá najednou celý seznam obrazovek, případně všechny profily i obrazovky. HA zná poslední potvrzený seznam. Aktuální seznam neumí z váhy vyčíst, takže změny provedené jinou aplikací se mohou přepsat.
 
 **Uložit** může povolenou změnu zařadit k příštímu rozpoznanému vážení. Další uložení může nahradit čekající změnu. **Uložit v HA** ponechá místní návrh. Po smazání, importu nebo obnovení zkontroluj seznam v záložce **Váha** a odeslání potvrď zvlášť. Než začneš používat jinou aplikaci nebo odebereš integraci, zruš čekající zápis při připojené proxy.
@@ -64,7 +64,7 @@ Po přerušení zápisu obrazovek může proxy přenos zopakovat při dalším r
 ## Obnova a soukromí
 
 - **Zálohy** uchovávají posledních 20 automatických a až 10 ručních kopií. Samostatnou kopii před zápisem profilů nahradí další zápis. Obnova nejprve uloží současný návrh, pak nahradí celý místní seznam. Historie zůstává zachovaná.
-- V záložce **Váha** uvidíš pokusy o spojení a frontu do HA. Když proxy vysílání nezachytí, chyba se nemusí objevit. Zkontroluj vzdálenost, spojení s telefonem a potvrzení profilů. Pokud fronta neklesá, prověř dostupnost HA. Při prvním připojení bez zálohy drží proxy frontu v RAM. Restart může neodeslaná data smazat. [Uložení do flash a limity](esphome/README.md#measurement-queue).
+- V záložce **Váha** uvidíš poslední úspěšný přenos, frontu měření a signál Bluetooth. Počty přenosů a starší chyby najdeš v části **Podrobná diagnostika**. Když proxy vysílání nezachytí, chyba se nemusí objevit. Zkontroluj vzdálenost, spojení s telefonem a potvrzení profilů. Pokud fronta neklesá, prověř dostupnost HA. Při prvním připojení bez zálohy drží proxy frontu v RAM. Restart může neodeslaná data smazat. [Uložení do flash a limity](esphome/README.md#measurement-queue).
 - Upřednostni HTTPS. Místní HTTP vyžaduje souhlas při každém pokusu. I když prohlížeč klíč šifruje, podvržená stránka jej může zachytit. HA klíč krátce zpracuje v paměti a nezahrnuje jej do záloh správce. Uchovej si bezpečnou kopii pro změnu adres nebo klíče API. [Uložení klíče](esphome/README.md#managed-association-key).
 - Exporty a soubory HA obsahují soukromá data. Omez přístup k entitám a chraň zálohy. Po odebrání integrace data zůstávají. Pro úplné odstranění dat správce nejdřív vyprázdni frontu, odeber integraci, zastav HA a odstraň jeho soubory `.storage/withings_local_manager` včetně případných `.bridge`, `.previous_bridge` a `.history` a starších souborů `withings_local_manager_history.json` či `withings_local_manager_bootstrap.json`. Exporty, Recorder, paměť zařízení a systémové zálohy zůstávají zvlášť.
 
