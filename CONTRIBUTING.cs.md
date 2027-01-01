@@ -22,7 +22,21 @@
 
 Úloha `package` čeká na `tests`, `esphome`, `hacs`, `hassfest`. Potom sestaví balíčky z kontrolovaného commitu a ověří jejich SHA-256. Při chybě nejdřív oprav příčinu v `develop`. Sloučení pouze v místním Gitu nespustí GitHub Actions.
 
-Pro `main` doporučujeme v nastavení GitHubu vyžadovat pull request a úspěšné kontroly včetně `package`. Samotný workflow přímému pushi nezabrání.
+## Chráněná větev pro vydání
+
+Pravidlo **Develop to main** na GitHubu vyžaduje pro `main` pull request a šest úspěšných kontrol. [Kontrola release-source](.github/workflows/release-source.yml) ověří, že změny přicházejí z větve `develop` tohoto repozitáře. Dalších pět kontrol tvoří `tests`, `esphome`, `hacs`, `hassfest` a `package`. Veřejnou výchozí větví zůstává `main`. Pracuj v `develop` nebo do ní posílej pull requesty z pracovních větví.
+
+Při sloučení do `main` použij merge commit. Před další prací ho přenes zpět do `develop`. V čisté pracovní kopii spusť následující příkazy.
+
+```sh
+git fetch origin
+git switch develop
+git merge --ff-only origin/develop
+git merge --ff-only origin/main
+git push origin develop
+```
+
+Pokud se větve rozešly, sluč `origin/main` do aktualizované větve `develop`, vyřeš případné konflikty a spusť kontroly. K synchronizaci nepoužívej vynucený push.
 
 ## Příprava verze
 
