@@ -1186,7 +1186,28 @@ with sync_playwright() as pw:
     dialog.wait_for(state="detached")
     assert page.evaluate("window.secretOps") == ["prepare", "save"]
     fits()
-    print("PASS M23 browser HTTPS, validation, sealed credential and cleared input")
+    # A replaced or reset ESP keeps the key in HA: restore it with no re-entry.
+    page.evaluate("""() => {
+        const original = window.manage;
+        window.manage = async msg => {
+          if (msg.type === "withings_local_manager/association" && msg.action === "restore") {
+            if (!msg.confirmed) throw Error("unconfirmed restore");
+            window.secretOps.push("restore");
+            return {source: "stored"};
+          }
+          return original(msg);
+        };
+    }""")
+    permissions.update(key_source="missing", key_backup=True)
+    click("device")
+    page.locator("#scale-key[open]").wait_for()
+    page.get_by_text("HA holds a backup of the key", exact=False).wait_for()
+    click("restore-association")
+    page.get_by_text("Key stored on ESP32", exact=True).wait_for()
+    assert page.evaluate("window.secretOps") == ["prepare", "save", "restore"]
+    permissions.pop("key_backup")
+    fits()
+    print("PASS M23 browser HTTPS, validation, sealed credential, restore and cleared input")
     assert not page.locator("#trust-http").count()
     # Use a separate HTTPS test origin to verify the real HTTP fallback against
     # native WebCrypto. No TLS exceptions or secure-origin overrides.

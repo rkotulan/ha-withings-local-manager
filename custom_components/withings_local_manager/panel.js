@@ -1430,10 +1430,12 @@ class WithingsManager extends HTMLElement {
     const t = this.t.bind(this);
     if (dev.scale?.installation === "factory")
       return dev.provision
-        ? this.guide(3, t("Tovární váha. Vygeneruj nový klíč, ulož ho do ESP32 a pak ho zapiš do váhy tlačítkem u párování.", "Factory scale. Generate a new key, save it to ESP32, then write it to the scale from the pairing section."))
+        ? this.guide(3, t("Tovární váha. Vygeneruj nový klíč a ulož ho do ESP32 (zálohuje se v HA), pak ho zapiš do váhy tlačítkem u párování.", "Factory scale. Generate a new key and save it to ESP32 (HA keeps a backup), then write it to the scale from the pairing section."))
         : `<section>${t("Váha je v továrním stavu. Nejdřív ji aktivuj u výrobce.", "Factory state detected. Activate the scale with the manufacturer first.")}</section>`;
     if (!["stored", "firmware"].includes(dev.key_source))
-      return this.guide(3, t("Použij stávající klíč aktivované váhy. Uloží se do ESP32.", "Use the existing key of an activated scale. It will be stored on ESP32."));
+      return this.guide(3, dev.key_backup
+        ? t("HA má zálohu klíče. Obnov ho do ESP32 v sekci Asociační klíč.", "HA holds a backup of the key. Restore it to ESP32 in the Association key section.")
+        : t("Použij stávající klíč aktivované váhy. Uloží se do ESP32.", "Use the existing key of an activated scale. It will be stored on ESP32."));
     if (this.readyToWeigh) return this.weighStep(true);
     return this.guide(4, !dev.can_pair
       ? t("Povol párování ve firmwaru proxy a znovu ověř spojení.", "Enable pairing in the proxy firmware and check the connection again.")
@@ -2468,6 +2470,8 @@ class WithingsManager extends HTMLElement {
         this.shadowRoot.querySelector("#pin");
       if (!answer.key_source && this.device?.key_source)
         answer.key_source = this.device.key_source;
+      if (answer.key_backup === undefined && this.device?.key_backup !== undefined)
+        answer.key_backup = this.device.key_backup;
       this.device = answer;
       if (!entering) this.render();
       if (
@@ -2973,21 +2977,29 @@ class WithingsManager extends HTMLElement {
     };
     const enabled = ["stored", "missing", "firmware", "storage_error"].includes(source);
     const locked = active || dev.ticket || dev.token || dev.screens_unconfirmed;
+    const canRestore = dev.key_backup && ["missing", "storage_error"].includes(source);
     let body = "";
     if (enabled && locked)
       body = t("Nejdřív dokonči párování nebo přenos nastavení.", "Finish pairing or the settings transfer first.");
-    else if (enabled && !this.canSealKey())
+    else if (enabled && !canRestore && !this.canSealKey())
       body = t("Pro zadání klíče otevři Home Assistant přes HTTPS.", "Open Home Assistant over HTTPS to enter the key.");
     else if (enabled) {
       const http = location.protocol === "http:";
-      body = `${http ? this.httpWarning() : ""}
+      const restore = canRestore
+        ? `<p class="hint" role="status">${t("HA má zálohu klíče. Obnov ho do tohoto ESP32 bez nového párování.", "HA holds a backup of the key. Restore it to this ESP32 without re-pairing.")}</p>
+        <div class="end">${button("restore-association", t("Obnovit klíč z HA", "Restore key from HA"), "", "primary")}</div>`
+        : "";
+      const entry = this.canSealKey()
+        ? `${http ? this.httpWarning() : ""}
         <div id="key-entry" ${http ? "hidden" : ""}>
         <p class="hint">${dev.provision
-          ? t("Tovární váha: vygeneruj nový klíč, zkopíruj si ho jako zálohu a ulož do ESP32. Nikdy na aktivované váze.", "Factory scale: generate a new key, copy it as your backup, then save it to ESP32. Never on an activated scale.")
+          ? t("Tovární váha: vygeneruj nový klíč a ulož do ESP32. Klíč se zazálohuje v HA. Nikdy na aktivované váze.", "Factory scale: generate a new key and save it to ESP32. HA keeps a backup. Never on an activated scale.")
           : t("Zadej stávající klíč aktivované váhy. Změní se pouze klíč v ESP32. Správnost ověř novým vážením.", "Enter the existing key of an activated scale. Only the ESP32 will change. Verify with a new weigh-in.")}</p>
-        <p class="hint" id="key-backup" role="status" hidden>${t("Toto je jediná kopie klíče. Ulož si ji bezpečně — bez ní nepůjde vyměnit ESP bez nového párování.", "This is the only copy of the key. Store it safely — without it you cannot replace the ESP without re-pairing.")}</p>
+        <p class="hint" id="key-backup" role="status" hidden>${t("Klíč se uloží i v HA a půjde obnovit na nové ESP. Pro jistotu si ho můžeš poznamenat.", "The key is also saved in HA and can be restored to a new ESP. You may note it down as an extra backup.")}</p>
         <label>${t("Asociační klíč váhy (32 znaků)", "Scale association key (32 characters)")}<input type="password" id="association" ${http ? "disabled" : ""} autocomplete="off" spellcheck="false" autocapitalize="off"></label>
-        <div class="end">${dev.provision ? button("generate-key", t("Vygenerovat nový klíč", "Generate new key")) : ""}${button("save-association", t("Uložit do ESP32", "Save to ESP32"), "", "primary")}</div></div>`;
+        <div class="end">${dev.provision ? button("generate-key", t("Vygenerovat nový klíč", "Generate new key")) : ""}${button("save-association", t("Uložit do ESP32", "Save to ESP32"), "", "primary")}</div></div>`
+        : "";
+      body = `${restore}${entry}`;
     }
     return this.fold("scale-key", t("Asociační klíč", "Association key"),
       `<p class="hint" role="status">${esc(labels[source] || "")}</p>${body}`,
@@ -3092,9 +3104,30 @@ class WithingsManager extends HTMLElement {
       this.busy = this.deviceBusy = false;
     }
   }
+  async restoreAssociation() {
+    // Re-deliver the key HA already holds to a replaced or reset ESP. No key
+    // entry, sealing or browser crypto is needed, so this also works over HTTP.
+    const dev = this.device;
+    if (!dev || this.deviceBusy) return;
+    const t = this.t.bind(this);
+    if (!confirm(t("Obnovit uložený klíč z HA do tohoto ESP32?", "Restore the saved key from HA to this ESP32?")))
+      return;
+    const req = {type: "withings_local_manager/association", node: dev.node, revision: this.data.revision};
+    this.busy = this.deviceBusy = true;
+    try {
+      const result = await this.callWS({...req, action: "restore", confirmed: true});
+      if (result.source !== "stored") return this.error("key_storage");
+      dev.key_source = result.source;
+      if (this.isConnected && this.tab === "device" && this.device === dev) this.render();
+    } catch (error) {
+      this.error(error.code || "key_storage");
+    } finally {
+      this.busy = this.deviceBusy = false;
+    }
+  }
   generateKey() {
-    // Mint the key in the browser so it can be backed up by the admin before it
-    // is sealed and stored. Printable ASCII 33..126, matching the firmware.
+    // Mint the key in the browser so the admin may note it before it is sealed,
+    // stored on ESP32 and backed up in HA. Printable ASCII 33..126, as firmware.
     const input = this.shadowRoot.getElementById("association");
     if (!input || input.disabled || this.deviceBusy) return;
     const bytes = new Uint8Array(32);
@@ -3194,6 +3227,7 @@ class WithingsManager extends HTMLElement {
     if (cmd === "use-scale") return this.chooseScale(id);
     if (cmd.startsWith("verify-")) return this.verifyReading(cmd.slice(7));
     if (cmd === "save-association") return this.saveAssociation();
+    if (cmd === "restore-association") return this.restoreAssociation();
     if (cmd === "generate-key") return this.generateKey();
     if (cmd === "secret-copy") return this.copySecrets();
     if (cmd === "card-yaml")

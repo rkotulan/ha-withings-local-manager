@@ -70,7 +70,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         webcomponent_name="withings-scale-panel",
         sidebar_title="Withings Local",
         sidebar_icon="mdi:scale-bathroom",
-        module_url=PANEL_URL + "&m=39",
+        module_url=PANEL_URL + "&m=40",
         require_admin=True,
         config_panel_domain=DOMAIN,
     )
@@ -424,6 +424,7 @@ async def ws_device(hass, connection, msg):
                 view = await runtime["bridge"].handle(runtime["state"], msg)
             if msg["action"] == "status":
                 view["key_source"] = await key_status(runtime["bridge"])
+                view["key_backup"] = bool(runtime["bridge"].data.get("association_key"))
                 bridge = runtime["bridge"]
                 if (bridge.data.get("local_only") and not bridge.data["base"]["users"]
                         and not runtime["history"].detection.extra()

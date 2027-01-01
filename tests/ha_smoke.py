@@ -1173,7 +1173,6 @@ async def check_key(hass, runtime, client, key_writes):
     hass.config_entries.async_loaded_entries.return_value[0].data["noise_psk"] = (
         base64.b64encode(psk).decode()
     )
-    before = json.dumps(runtime["bridge"].data)
 
     async def request(action, error=None, **extra):
         client.send_error.reset_mock()
@@ -1225,7 +1224,9 @@ async def check_key(hass, runtime, client, key_writes):
             continue
         assert await request("save", **args) == {"source": "stored"}
         await request("save", "stale", **args)
-    assert len(key_writes) == 2 and json.dumps(runtime["bridge"].data) == before
+    assert len(key_writes) == 2
+    # HA now keeps the key encrypted at rest so an ESP swap needs no re-pairing.
+    assert bytes.fromhex(runtime["bridge"].data["association_key"]) == secret
     blob = bytes.fromhex(key_writes[-1])
     wrapping = HKDF(
         algorithm=hashes.SHA256(),
@@ -1247,9 +1248,23 @@ async def check_key(hass, runtime, client, key_writes):
             timeout=10,
             text=True,
         )
+    # Restore to a replaced or reset ESP: re-seal the stored key, no re-entry.
+    await request("restore", "disabled", confirmed=True)  # node already has the key
+    key_writes.clear()  # emulate a fresh node with no stored key
+    saved = runtime["bridge"].data.pop("association_key")
+    await request("restore", "disabled", confirmed=True)  # nothing backed up to restore
+    runtime["bridge"].data["association_key"] = saved
+    await request("restore", "invalid")  # a restore must be confirmed
+    assert await request("restore", confirmed=True) == {"source": "stored"}
+    assert len(key_writes) == 1
+    again = bytes.fromhex(key_writes[-1])
+    assert (
+        AESGCM(wrapping).decrypt(again[:12], again[12:], b"wlm/v1|02:00:00:00:00:01|")
+        == secret
+    )
     assert "key_offer" not in runtime
     print(
-        "PASS M23 admin, sealed transfer, invalid data, replay and no persistent HA key"
+        "PASS M23 admin, sealed transfer, invalid data, replay, HA key backup and restore"
     )
 
 
