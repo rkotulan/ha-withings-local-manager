@@ -52,7 +52,7 @@ def package(destination):
             if path.startswith(HA):
                 name = path.removeprefix(HA)
                 if re.fullmatch(
-                    r"[\w]+\.py|panel\.js|node\.txt|manifest\.json|strings\.json|translations/[\w-]+\.json|brand/[\w.-]+\.png",
+                    r"[\w]+\.py|(?:panel|android)\.js|node\.txt|manifest\.json|strings\.json|translations/[\w-]+\.json|brand/[\w.-]+\.png",
                     name,
                 ):
                     manager[name] = source.read(path)
@@ -80,6 +80,13 @@ def package(destination):
             {
                 "__init__.py",
                 "panel.js",
+                "android.js",
+                "android.py",
+                "detection.py",
+                "migration.py",
+                "node_package.py",
+                "people.py",
+                "scales.py",
                 "node.txt",
                 "translations/cs.json",
                 "translations/en.json",
@@ -90,6 +97,10 @@ def package(destination):
             {
                 "components/body_smart/__init__.py",
                 "components/withings_manager/__init__.py",
+                "components/body_smart/radio.h",
+                "components/body_smart/target.h",
+                "components/withings_manager/discovery.h",
+                "components/withings_manager/models.h",
                 "first-reading.example.yaml",
                 "body-smart.example.yaml",
             },

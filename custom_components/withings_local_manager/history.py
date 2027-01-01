@@ -19,8 +19,13 @@ from homeassistant.helpers.storage import Store
 
 from .bridge import persist
 from .const import DOMAIN
+from .detection import Detection, active_profiles
 from .model import Invalid, require
-from .records import GUEST, METRICS, projected, valid_values
+from .records import (
+    GUEST, METRICS, PULSE, attach_pulse, consume_pulse, projected, pulse_status,
+    same_weight, valid_values,
+)
+from .scales import instances, suffix
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +86,9 @@ def decode_diagnostics(payload):
     require(type(data.get("rssi")) is int and -127 <= data["rssi"] <= 0)
     require(max(data["queued"], data["restored"]) <= data["capacity"] <= 256)
     require(max(data["groups"], data["expected"]) <= 256)
+    if "conflicts" in data:
+        require(type(data["conflicts"]) is int and 0 <= data["conflicts"] < 2**32)
+        result["conflicts"] = data["conflicts"]
     return {**result, "rssi": data["rssi"] or None}
 
 
@@ -106,7 +114,7 @@ def identities(link):
     return users
 
 
-def merge(data, page, users):
+def merge(data, page, users, conflicts=None):
     """Validate a whole page before committing. Never key by weight or receipt time."""
     require(isinstance(page, list) and len(page) <= 6)
     updated = data
@@ -115,29 +123,55 @@ def merge(data, page, users):
         uid, at, *values = row
         require(type(uid) is int and uid in users, "roster")
         require(type(at) is int and 946684800 <= at < 2**32)
+        member, key = users[uid], str(at)
+        source = updated.get(member, {})
+        old = source.get("rows", {}).get(key)
+        if values[0] is None:
+            # Only a well-formed standalone heart rate is accepted without weight.
+            bpm = values[PULSE]
+            require(uid != 0 and type(bpm) in (float, int) and 0 < bpm < 1e17)
+            require(all(v is None for i, v in enumerate(values) if i != PULSE))
+            if (old and old[PULSE]) or key in source.get("pulses", {}):
+                continue
+            if updated is data:
+                updated = deepcopy(data)
+            attach_pulse(updated.setdefault(member, {"rows": {}, "excluded": []}), key, bpm)
+            continue
         valid_values(values)
+        if values[PULSE] == 0:
+            values[PULSE] = None
         if uid == 0:
             values[1:] = [None] * (len(values) - 1)
-        member, key = users[uid], str(at)
-        old = updated.get(member, {}).get("rows", {}).get(key)
         # A later page may complete a previously missing metric.
         if old is not None:
+            if not same_weight(old[0], values[0]):
+                if conflicts is not None:
+                    conflicts.add((uid, at))
+                continue  # Same identity, conflicting weight. Never combine these.
             values = [
-                a if a is not None else b for a, b in zip(old, values, strict=True)
+                b if a is None or (i == PULSE and a == 0) else a
+                for i, (a, b) in enumerate(zip(old, values, strict=True))
             ]
             if old == values:
                 continue
         if updated is data:
             updated = deepcopy(data)
-        updated.setdefault(member, {"rows": {}, "excluded": []})["rows"][key] = values
+        target = updated.setdefault(member, {"rows": {}, "excluded": []})
+        consume_pulse(target, key, values)
+        target["rows"][key] = values
     return updated
 
 
 class History:
     def __init__(self, hass, bridge):
         self.bridge = bridge
+        self.detection = Detection(hass, bridge)
+        # A managed write replaces the complete list. When an extra scale ID
+        # exists, keep ordinary edits local and require separate manual review.
+        bridge.unlisted_users = self.detection.unlisted
+        bridge.adoption = self.detection.adoption
         self.store = Store(
-            hass, 1, DOMAIN + ".history", private=True, atomic_writes=True
+            hass, 1, DOMAIN + suffix(bridge.data) + ".history", private=True, atomic_writes=True
         )
         self.lock = asyncio.Lock()
         self.checked = -1e9
@@ -147,6 +181,7 @@ class History:
         self.last_ack = 0
         self.last_saved = 0
         self.last_added = 0
+        self.conflicts = 0
         # Volatile receipts for the setup check. Never derive them from restored rows.
         self.receipts = {}
         self.revision = uuid4().hex
@@ -159,9 +194,38 @@ class History:
         for listener in tuple(self.listeners):
             listener()
 
+    def users(self):
+        link = self.bridge.data
+        users = identities(link)
+        users.update({uid: p["id"] for uid, p in self.detection.extra().items()})
+        # Drain outstanding readings even after an alias target was archived.
+        if self.detection.data:
+            for uid, item in self.detection.data["links"].items():
+                if item.get("target") in link["archive"]:
+                    users.setdefault(int(uid), item["target"])
+        return users
+
+    async def recover_detected(self):
+        """Finish a confirmed enrollment even after a crash between store writes."""
+        if not self.detection.data:
+            return
+        data = self.detection.data
+        for uid, profile in self.detection.extra().items():
+            item = data["links"][str(uid)]
+            if first := item.get("first"):
+                row = [*first, *([None] * (len(METRICS) - 1))]
+                await self.save(merge(self.data, [row], {uid: profile["id"]}))
+                if data is self.detection.data:
+                    data = deepcopy(data)
+                del data["links"][str(uid)]["first"]
+                self.last_saved, self.last_added = int(time.time()), 1
+        if data is not self.detection.data:
+            await self.detection.save(data)
+
     async def sync_members(self):
         """Only send confirmed device IDs. This does not start a BLE operation."""
         link = self.bridge.data
+        await self.recover_detected()
         if link.get("local_only") and "first_sample" in link:
             await self.save(merge(self.data, [link["first_sample"]], identities(link)))
             await self.bridge.commit(
@@ -172,6 +236,9 @@ class History:
         wire = "".join(
             f"{u['id']:08x}{int(len(p['screens']) > 1)}"
             for p, u in zip(base["profiles"], base["users"], strict=True)
+        ) + "".join(
+            f"{uid:08x}{int(len(p['screens']) > 1)}"
+            for uid, p in self.detection.extra().items()
         )
         try:
             await self.bridge.check_version()
@@ -186,6 +253,25 @@ class History:
             )
         except Invalid:
             self.routes = None
+
+    def last_reading(self):
+        """Newest original observation by scale time, independent of BLE attempts."""
+        link = self.bridge.data
+        latest = None
+        active = {p["id"] for p in active_profiles(self)}
+        upper = int(time.time()) + 60
+        for pid, member in self.data.items():
+            blocked = set(member.get("excluded", ()))
+            moved = member.get("moves", {})
+            at = max((int(k) for k in member["rows"] if k not in moved and int(k) not in blocked
+                      and int(k) <= upper),
+                     default=0)
+            if at and (not latest or at > latest["at"]
+                       or (at == latest["at"] and "kind" in latest and pid in active)):
+                latest = {"at": at, "pulse": pulse_status(link, pid, member["rows"][str(at)])}
+                if pid not in active:
+                    latest["kind"] = "guest" if pid == GUEST else "archived"
+        return latest
 
     async def diagnostics(self):
         state, report = "offline", None
@@ -202,6 +288,9 @@ class History:
         return {
             "state": state,
             "transfer": report,
+            "last_reading": self.last_reading(),
+            "pending_pulses": sum(len(m.get("pulses", {})) for m in self.data.values()),
+            "conflicts": self.conflicts,
             "problem": "receiving" if self.lock.locked() else self.problem,
             "last_ack": self.last_ack,
             "last_saved": self.last_saved,
@@ -211,18 +300,17 @@ class History:
 
     async def load(self, hass):
         path = Path(hass.config.path(DOMAIN + "_history.json"))
-        try:
-            self.entities = await hass.async_add_executor_job(bindings, path)
-        except (ValueError, OSError):
-            self.entities = {}
-            _LOGGER.error("Cannot load history sensor mapping. Check %s", path.name)
-        self.legacy = (
-            {} if self.bridge.data.get("native_sensors") else dict(self.entities)
-        )
-        if self.bridge.data.get("native_sensors"):
-            self.entities = {}
+        self.entities = {}
+        if not self.bridge.data.get("native_sensors"):
+            try:
+                self.entities = await hass.async_add_executor_job(bindings, path)
+            except (ValueError, OSError):
+                _LOGGER.error("Cannot load history sensor mapping. Check %s", path.name)
+        self.legacy = dict(self.entities)
         self.zone = await hass.async_add_executor_job(ZoneInfo, hass.config.time_zone)
         self.data = await self.store.async_load() or {}
+        await self.detection.load()
+        await self.recover_detected()
 
     async def save(self, data):
         if data is not self.data:
@@ -250,8 +338,9 @@ class History:
                 self.problem = "none"
                 return True
             try:
-                users = identities(self.bridge.data)
-                updated = merge(self.data, page, users)
+                users = self.users()
+                conflicts = set()
+                updated = merge(self.data, page, users, conflicts)
             except Invalid as err:
                 if str(err) == "roster":
                     self.problem = "roster"
@@ -264,11 +353,19 @@ class History:
                 fresh = [
                     (users[row[0]], row[1])
                     for row in page
-                    if str(row[1])
+                    if row[2] is not None and str(row[1])
                     not in self.data.get(users[row[0]], {}).get("rows", {})
                 ]
                 await self.save(updated)
                 self.last_saved = int(time.time())
+                if self.bridge.data.get("local_only"):
+                    # A restored mapping alone does not establish that the ID
+                    # belongs to this scale. Count real weight rows only.
+                    assigned = set(self.detection.assigned().values())
+                    self.detection.observed_ids.update(
+                        row[0] for row in page if row[0] in assigned and row[2] is not None
+                        and row[1] <= self.last_saved + 15 and (users[row[0]], row[1]) in fresh
+                    )
                 for profile, at in fresh:
                     if (
                         self.receipts.get(profile, (0, 0))[0]
@@ -282,6 +379,7 @@ class History:
                 await self.bridge.call("history_ack", payload=payload) == "ok", "proxy"
             )
             self.last_ack = int(time.time())
+            self.conflicts += len(conflicts)
             self.problem = "none"
             if len(page) < 6:
                 return True
@@ -339,12 +437,13 @@ class History:
         vol.Required("entity_id"): str,
         vol.Optional("at"): vol.All(int, vol.Range(min=946684800, max=2**32 - 1)),
         vol.Optional("exclude"): bool,
+        vol.Optional("person"): str,
+        vol.Optional("origin"): vol.In((1, 2)),
     }
 )
 @websocket_api.async_response
 async def ws_history(hass, connection, msg):
     runtime = hass.data.get(DOMAIN)
-    history = runtime and runtime.get("history")
     entity = msg["entity_id"]
     user = connection.user
     edit = "exclude" in msg or "at" in msg
@@ -355,9 +454,30 @@ async def ws_history(hass, connection, msg):
     ):
         connection.send_error(msg["id"], "unauthorized", "Access denied")
         return
-    if not history or entity not in history.entities:
+    people = runtime.get("people") if runtime else None
+    if people and entity in people.entities:
+        key = people.entities[entity]
+        try:
+            async with runtime["lock"], runtime["second"]["lock"]:
+                require(runtime is hass.data.get(DOMAIN) and
+                        all(not r["history"].closed for r in people.targets), "offline")
+                if edit:
+                    await people.mark(key, msg)
+                connection.send_result(msg["id"], people.view(key, user.is_admin))
+        except (Invalid, OSError, HomeAssistantError):
+            connection.send_error(msg["id"], "history", "Combined history unavailable")
+        return
+    if "person" in msg or "origin" in msg:
+        connection.send_error(msg["id"], "history", "Invalid source")
+        return
+    matches = [
+        r["history"] for r in instances(runtime)
+        if r.get("history") and entity in r["history"].entities
+    ]
+    if len(matches) != 1:
         connection.send_result(msg["id"], None)
         return
+    history = matches[0]
     profile = history.entities[entity]
     try:
         if edit:

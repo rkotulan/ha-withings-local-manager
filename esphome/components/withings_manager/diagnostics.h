@@ -50,11 +50,11 @@ class TransferStats {
     std::snprintf(out, sizeof(out),
         R"({"phase":"%s","ok":%u,"failed":%u,"retries":%u,"rssi":%d,"seen":%u,"success":%u,"failure":%u,)"
         R"("error":"%s","error_phase":"%s","groups":%u,"expected":%u,"ms":%u,"queued":%u,"capacity":%u,)"
-        R"("restored":%u,"storage":"%s"})",
+        R"("restored":%u,"storage":"%s","conflicts":%u})",
         phase_, success_, failed_, retries_, rssi_, last_seen_, last_success_, last_failure_,
         error_, error_phase_, groups_, expected_, unsigned(active_ ? now - started_ : duration_),
         unsigned(history.size()), unsigned(History::CAPACITY), unsigned(history.restored()),
-        enabled ? history.protection() : "off");
+        enabled ? history.protection() : "off", unsigned(history.conflicts()));
     return out;
   }
 

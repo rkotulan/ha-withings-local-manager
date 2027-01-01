@@ -15,12 +15,15 @@ from model import Invalid, initial, transition
 
 state = initial()
 operations = []
+detection = {}
+decisions = []
 sync = {}
 queued = []
 permissions = {"writes": "none", "can_pair": False, "screens_only": True}
 linked = True
 current_node = "lab"
 learning = False
+nodes = ["lab", "new-node"]
 matched = []
 report = {
     "state": "online",
@@ -28,6 +31,7 @@ report = {
     "last_ack": 1750001000,
     "last_saved": 1750001000,
     "last_added": 2,
+    "last_reading": {"at": 1750000000, "pulse": {"state": "received", "bpm": 77}},
     "transfer": {
         "phase": "complete",
         "ok": 5,
@@ -54,6 +58,17 @@ def manage(msg):
     global state, linked, current_node, learning
     assert "Z" * 32 not in json.dumps(msg)
     if msg["type"] == "withings_local_manager/setup":
+        if msg["action"] == "discover_proxy":
+            assert msg["node"] == "lab"
+            if linked:
+                assert "access" not in msg
+            else:
+                assert msg["access"] == "a" * 64
+            return [
+                dict(node="lab", address=f"02:00:00:00:00:0{i}",
+                     identity=f"02:00:00:00:00:9{i}", age=1, rssi=-50-i)
+                for i in (1, 2)
+            ]
         if msg["action"] == "discover":
             return [
                 {
@@ -84,16 +99,28 @@ def manage(msg):
                 "readings": [{"name": "Example <A>", "at": 1750000000}],
             }
         if msg["action"] == "learn_yaml":
+            if not nodes:
+                assert msg["source"] == "github" and msg["address_from_ha"] and msg["managed_key"]
+                assert msg["allow_takeover"]
+                assert not msg["address"] and not msg["identity"]
+                return "body_smart:\n  learn_members: true\n"
             assert (
                 msg["address"] == "02:00:00:00:00:01"
                 and msg["identity"] == "02:00:00:00:00:99"
             )
-            assert msg["node"] == "body-smart-start" and msg["source"] == "github"
+            expected = "test-proxy" if msg.get("shared_proxy") else "body-smart-start"
+            assert msg["node"] == expected
+            assert msg["source"] == ("local" if msg.get("address_from_ha") else "github")
+            assert bool(msg.get("address_from_ha")) == bool(msg.get("shared_proxy"))
             assert "access" not in msg and "document" not in msg
             assert msg["managed_key"]
             return "body_smart:\n  learn_members: true\n"
         if msg["action"] == "connect" and msg.get("local_only"):
             assert msg["confirmed"] and "document" not in msg and msg["node"] == "lab"
+            if not state["profiles"]:
+                assert msg["address"] == "02:00:00:00:00:02"
+                detection.update(local_only=True, mapped=False, checked=True, enabled=True,
+                                 routed=True, pending=[], linked=[], targets=[])
             linked = learning = True
             return True
         if msg["action"] == "learn_start":
@@ -147,6 +174,7 @@ def manage(msg):
                 msg["confirmed"]
                 and msg["node"] == "lab"
                 and "access" not in msg["document"]
+                and msg["document"].get("takeover") is True
             )
             linked = True
             return True
@@ -154,8 +182,8 @@ def manage(msg):
             "linked": current_node if linked else None,
             "local_only": learning,
             "mapped": matched,
-            "nodes": ["lab", "new-node"],
-            "address": "02:00:00:00:00:01",
+            "nodes": nodes,
+            "address": "02:00:00:00:00:01" if state["profiles"] else None,
             "compatibility": "compatible",
             "firmware": "0.12.0",
             "scale": {
@@ -196,14 +224,24 @@ def manage(msg):
         }
         if op == "preview":
             view.update(token="test", mode=permissions["writes"], names=["Example <A>"])
-            if permissions["writes"] == "profiles":
+            if detection.get("can_review"):
+                view.update(adopting=["T37"], profile_queue=True, old_values=[{}])
+                if sync.get("takeover"):
+                    view.update(initial=True, mode="profiles", writes="profiles", changed=True)
+                view["changes"].update(edited=[], added=["T37"], screens=5)
+            elif permissions["writes"] == "profiles":
                 view.update(old_values=[{"height_cm": 170}], profile_queue=True)
                 view["changes"]["removed"] = ["ZZ"]
         if permissions.get("replace"):
             view.update(ticket="test", status="retry")
         if op == "send":
             assert msg["confirmed"] and msg["target"] == "test"
-            if permissions["writes"] == "profiles":
+            if detection.get("can_review"):
+                assert msg["confirm_adoption"] and not msg["confirm_removal"]
+                if sync.get("takeover"):
+                    assert msg["member_count"] == 1
+                sync.update(status="profiles_queued", pending=True)
+            elif permissions["writes"] == "profiles":
                 assert msg["confirm_removal"]
             view.update(ticket="test", status="queued")
         if op == "cancel":
@@ -231,13 +269,33 @@ def manage(msg):
                 "created": None,
                 "profiles": permissions["profile_backup"],
             }
-        if msg["action"] != "get":
-            state = transition(state, msg, scale_backup=snapshot)
+        if msg["action"] == "recheck_users":
+            assert msg["confirmed"] and detection["ignored"]
+            detection["rechecking"] = True
+        elif msg["action"] in ("assign_user", "ignore_user"):
+            if msg["action"] == "ignore_user":
+                detection["ignored"] = True
+            assert msg["confirmed"] and not msg.get("sync")
+            assert detection["pending"].pop(0)["token"] == msg["token"]
+            decisions.append(msg)
+            if "data" in msg:
+                detection["linked"].append({**msg["data"], "local": True})
+                fields = dict(msg["data"])
+                details = fields.pop("details")
+                detection["readers"] = [dict(fields, id="f"*32, initials="T37",
+                                             screens=["weight","heart_rate"] if details else ["weight"])]
+        elif msg["action"] != "get":
+            readers = {p["id"]:p for p in detection.get("readers",[])}
+            state = transition(state, msg, scale_backup=snapshot, readers=readers)
+            if msg["action"] == "edit_reader":
+                assert not msg.get("sync")
+                detection["can_review"] = not detection.get("local_only") or bool(msg.get("prepare_member"))
         if msg.get("sync"):
             queued.append(msg["action"])
             sync.update(status="profiles_queued", pending=True)
         backups = [snapshot, *state["backups"]] if snapshot else state["backups"]
-        return {**state, "linked": linked, "sync": sync, "backups": backups}
+        return {**state, "linked": linked, "sync": sync, "backups": backups,
+                "detection": detection or None}
     except Invalid as exc:
         return {"error": str(exc)}
 
@@ -294,6 +352,46 @@ with sync_playwright() as pw:
     page.get_by_text("Orientační hmotnost 72,53 kg", exact=False).wait_for()
     language("en")
     page.get_by_text("Reference weight 72.53 kg", exact=False).wait_for()
+    detection.update(pending=[dict(token=str(i)*32, kg=61.25+i, at=1750000000+i)
+                              for i in range(3)], linked=[], targets=state["profiles"])
+    page.evaluate("() => document.querySelector('withings-local-manager').load('get')")
+    language("cs")
+    page.get_by_text("Nalezen nový uživatel váhy", exact=True).first.wait_for()
+    fits()
+    click("found-new")
+    dialog = page.get_by_role("dialog")
+    assert "61,25 kg" in dialog.inner_text()
+    dialog.locator(".cancel").click()
+    assert not decisions
+    click("found-new")
+    dialog.locator("input[name=name]").fill("Test 2")
+    assert float(dialog.locator("[name=weight_kg]").input_value()) == 61.25
+    dialog.locator(".primary").click()
+    assert dialog.is_visible() and not decisions
+    dialog.locator("[name=birth_date]").fill("1991-04-15")
+    dialog.locator("[name=sex]").select_option("female")
+    dialog.locator("[name=height_cm]").fill("170")
+    dialog.locator("[name=weight_kg]").fill("62.25")
+    fits()
+    dialog.locator(".primary").click()
+    page.wait_for_function("() => document.querySelector('withings-local-manager').data.detection.pending.length === 2")
+    assert decisions[0]["data"] == dict(name="Test 2", details=False, birth_date="1991-04-15",
+                                        sex="female", height_cm=170, weight_kg=62.25)
+    page.get_by_text("Orientační hmotnost 62,25 kg", exact=False).wait_for()
+    language("en")
+    click("found-link")
+    dialog.locator("select").select_option(index=1)
+    dialog.locator(".primary").click()
+    page.wait_for_function("() => document.querySelector('withings-local-manager').data.detection.pending.length === 1")
+    assert decisions[1]["target"] == state["profiles"][0]["id"]
+    click("found-ignore")
+    dialog.locator(".primary").click()
+    page.locator("[data-cmd=found-ignore]").wait_for(state="detached")
+    assert decisions[2]["action"] == "ignore_user"
+    click("recheck-users")
+    page.get_by_text("Waiting for previously ignored", exact=False).wait_for()
+    detection.clear()
+    print("PASS M32/M35 mobile CS/EN review, validation, prefill, create, link and ignore")
     fits()
     assert state["profiles"][0]["screens"] == [
         "weight",
@@ -350,15 +448,37 @@ with sync_playwright() as pw:
     page.get_by_text("Scale transfers", exact=True).wait_for()
     page.get_by_text("-70 dBm", exact=True).wait_for()
     page.get_by_text("6 / 256", exact=True).wait_for()
+    assert not page.get_by_text("Heart rate · 77 bpm").count()
     assert not page.locator("nav [data-cmd=setup]").count()
     assert page.locator("nav [data-cmd=device].selected").count() == 1
     assert not page.locator("#diagnostics").evaluate("el => el.open")
     report["transfer"]["phase"] = "failed"
+    report["transfer"]["queued"] = 0
     page.evaluate('document.querySelector("withings-local-manager").readDiagnostics()')
     page.locator("#transfer-health .warn").filter(has_text="Timed out").wait_for()
+    page.get_by_text("This attempt cannot confirm heart rate.", exact=False).wait_for()
+    assert not page.get_by_text("Heart rate · 77 bpm").count()
     report["transfer"]["phase"] = "complete"
     page.evaluate('document.querySelector("withings-local-manager").readDiagnostics()')
     page.locator("#transfer-health .warn").wait_for(state="hidden")
+    page.get_by_text("Heart rate · 77 bpm").wait_for()
+    for setting, label in (
+        ("on", "No heart rate recorded"),
+        ("off", "Heart rate currently off in profile"),
+        ("unknown", "Settings unverified"),
+    ):
+        report["last_reading"]["pulse"] = {"state": "missing", "setting": setting}
+        page.evaluate('document.querySelector("withings-local-manager").readDiagnostics()')
+        page.get_by_text(label, exact=True).wait_for()
+        assert not page.get_by_text("Heart rate · 77 bpm").count()
+        fits()
+    report["last_reading"] = {"at": 1750000000, "kind": "guest", "pulse": None}
+    report["pending_pulses"] = 1
+    page.evaluate('document.querySelector("withings-local-manager").readDiagnostics()')
+    page.get_by_text("Heart rate awaiting weight · 1").wait_for()
+    page.locator("#transfer-health").filter(has_text="Guest").wait_for()
+    report["pending_pulses"] = 0
+    report["transfer"]["queued"] = 6
     page.locator("#diagnostics summary").click()
     page.get_by_text("Reading measurements · Timed out", exact=False).wait_for()
     fits()
@@ -480,6 +600,134 @@ with sync_playwright() as pw:
     fits()
     click("rec-undo")
     page.locator("#to-1750000000").wait_for()
+    previous = state, permissions, sync
+    state, permissions, sync = initial(), dict(writes="none", can_pair=True, key_source="missing",
+                                              scale={"bond":"missing"}), {}
+    linked = False
+    nodes.clear()
+    page.set_viewport_size({"width": 360, "height": 780})
+    page.evaluate("document.body.replaceChildren(document.createElement('withings-local-manager'))")
+    language("cs")
+    click("guide-start")
+    page.get_by_text("Zatím nevidím žádnou kompatibilní proxy", exact=False).wait_for()
+    assert not page.locator("#android-log").count()
+    fits()
+    assert page.locator("#start-source").input_value() == "github"
+    version = json.loads((component / "manifest.json").read_text(encoding="utf-8"))["version"]
+    assert page.locator("#start-source option:checked").inner_text() == f"GitHub · v{version}"
+    assert not page.locator("#start-takeover").is_checked()
+    page.locator("#start-takeover").check()
+    page.locator("#start-address-ha").uncheck()
+    assert page.locator("#start-takeover").is_disabled()
+    assert not page.locator("#start-takeover").is_checked()
+    page.locator("#start-address-ha").check()
+    page.locator("#start-takeover").check()
+    with page.expect_download():
+        click("setup-learn_yaml")
+    nodes.append("lab")
+    click("setup")
+    page.get_by_text("První nastavení · 2 / 5", exact=True).wait_for()
+    page.locator("#start-access").fill("a" * 64)
+    click("radio-scan")
+    page.get_by_text("Withings · 00:92", exact=True).wait_for()
+    page.locator('[data-cmd="use-scale"][data-id="02:00:00:00:00:02"]').click()
+    page.locator("#start-confirm").check()
+    click("setup-start")
+    page.get_by_text("První nastavení · 3 / 5", exact=True).wait_for()
+    assert page.locator("#scale-key[open]").count()
+    assert not page.locator("[data-cmd=dev-pair]").count()
+    permissions.update(key_source="stored")
+    click("dev-status")
+    page.get_by_text("První nastavení · 4 / 5", exact=True).wait_for()
+    click("dev-pair")
+    page.locator("#pin").fill("012345")
+    click("dev-pin")
+    page.get_by_text("První nastavení · 5 / 5", exact=True).wait_for()
+    click("guide-profiles")
+    page.get_by_text("Zvaž se u proxy", exact=False).wait_for()
+    fits()
+    language("en")
+    detection.update(enabled=False)
+    click("guide-profiles")
+    page.get_by_text("This proxy lacks automatic detection", exact=False).wait_for()
+    detection.update(enabled=True, pending=[dict(token="f"*32, at=1750000010, kg=71.5)])
+    click("profiles")
+    click("found-new")
+    dialog = page.get_by_role("dialog")
+    dialog.locator("[name=name]").fill("Example")
+    dialog.locator("[name=birth_date]").fill("1980-01-01")
+    dialog.locator("[name=sex]").select_option("male")
+    dialog.locator("[name=height_cm]").fill("180")
+    dialog.locator(".primary").click()
+    page.get_by_text("Profiles · 1", exact=True).wait_for()
+    page.get_by_text("Reference weight 71.50 kg", exact=False).wait_for()
+    assert not page.locator(".guide").count()
+    fits()
+    print("PASS M36 mobile first setup, no proxy, YAML, scan, key, PIN, fallback and first user")
+    click("edit")
+    page.get_by_text("Readings in HA", exact=True).wait_for()
+    assert not page.locator("[data-cmd=delete]").count()
+    assert not page.locator("#screens,[data-cmd=full]").count()
+    page.locator("#receive-details").check()
+    page.locator("#receive-details").uncheck()
+    click("cancel")
+    detection.update(local_only=False)
+    detection["readers"][0]["screens"] = ["weight","heart_rate"]
+    sync.update(writes="profiles")
+    permissions.update(writes="profiles")
+    click("profiles")
+    page.get_by_text("Detected profile.", exact=False).wait_for()
+    language("cs")
+    click("edit")
+    page.get_by_text("Vážení neobsahuje iniciály", exact=False).wait_for()
+    assert page.locator("#screens input:checked").evaluate_all("els=>els.map(e=>e.value)") == [
+        "weight","heart_rate","muscle_mass","fat_mass","visceral_fat"]
+    click("down")
+    field("name", "Test 37")
+    before = operations.count("send")
+    page.locator("[type=submit]").click()
+    page.get_by_text("Převzít správu", exact=False).first.wait_for()
+    assert state["profiles"][0]["id"] == "f"*32 and state["profiles"][0]["screens"][1] == "muscle_mass"
+    assert page.locator("[data-cmd=profiles]").inner_text() == "Profily · 1"
+    fits()
+    click("dev-send")
+    assert operations.count("send") == before
+    language("en")
+    page.get_by_text("Take over management", exact=False).first.wait_for()
+    page.locator("#reviewed").check()
+    click("dev-send")
+    page.locator("#reviewed").wait_for(state="detached")
+    assert operations.count("send") == before + 1 and sync["pending"]
+    print("PASS M37 one profile card, read-only, screen order, CS/EN review, explicit first send")
+    state["profiles"] = []
+    detection.update(local_only=True, can_review=False, routed=True, assigned=[])
+    sync.update(pending=False, status="local", takeover=True, writes="none")
+    click("profiles")
+    page.get_by_text("Take over without a backup", exact=False).wait_for()
+    click("edit")
+    page.get_by_text("Scale screens",exact=True).wait_for()
+    page.locator("[type=submit]").click()
+    page.locator("#member-count").wait_for()
+    assert state["prepared"] == ["f"*32]
+    language("cs")
+    page.get_by_text("Kolik uživatelů má váha celkem?",exact=False).wait_for()
+    fits()
+    before = operations.count("send")
+    page.locator("#reviewed").check()
+    page.locator("#member-count").fill("2")
+    click("dev-send")
+    page.get_by_text("Počet osob na váze", exact=False).wait_for()
+    assert operations.count("send") == before
+    page.locator("#member-count").fill("1")
+    click("dev-send")
+    page.locator("#member-count").wait_for(state="detached")
+    assert operations.count("send") == before + 1
+    language("en")
+    print("PASS M38 mobile two-language first roster, member count and explicit approval")
+    state, permissions, sync = previous
+    detection.clear()
+    nodes.append("new-node")
+    learning = False
     linked = False
     page.evaluate(
         "document.body.replaceChildren(document.createElement('withings-local-manager'))"
@@ -492,22 +740,65 @@ with sync_playwright() as pw:
     page.evaluate("""Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{
     const lines=text.trim().split('\\n');
     window.managedCopy = lines.length===2 && !text.includes("association_key");
+    window.proxyCopy = lines.length===1 && lines[0].startsWith('test_proxy_wlm_access:') &&
+        JSON.parse(lines[0].split(': ')[1]).length===64;
     window.localCopy = lines.length===3 && lines[0].startsWith('body_smart_start_wlm_access:') &&
         JSON.parse(lines[0].split(': ')[1]).length===64 &&
         atob(JSON.parse(lines[1].split(': ')[1])).length===32 &&
         JSON.parse(lines[2].split(': ')[1])==='Z'.repeat(32);
     }}})""")
     click("setup")
+    page.locator("#start-proxy").select_option("lab")
+    page.locator("#start-access").fill("a" * 64)
+    click("radio-scan")
+    page.get_by_text("Withings · 00:92", exact=True).wait_for()
+    options = page.locator('[data-cmd="use-scale"]')
+    assert options.count() == 2
+    options.nth(1).click()
+    assert page.locator("#start-identity").input_value() == "02:00:00:00:00:92"
+    assert page.locator("#start-address").input_value() == "02:00:00:00:00:02"
+    page.locator("#start-confirm").check()
+    page.locator("#start-proxy").select_option("new-node")
+    assert not page.locator("#start-access").input_value()
+    assert not page.locator("#start-confirm").is_checked()
+    assert not page.locator("#start-address").input_value()
+    assert options.count() == 0
+    print("PASS M27 multiple scale selection and reset on proxy change")
     click("discover")
     page.get_by_text("Old advertisement.", exact=False).wait_for()
     assert page.locator('[data-cmd="use-scale"]').count() == 1
     click("use-scale")
     assert page.locator("#start-address").input_value() == "02:00:00:00:00:01"
     assert page.locator("#start-identity").input_value() == "02:00:00:00:00:99"
+    page.locator("#manual-addresses summary").click()
     page.locator("#start-address").fill("02:00:00:00:00:04")
     assert page.locator("#start-identity").input_value() == ""
     click("use-scale")
     fits()
+    page.locator("#start-shared").check()
+    assert page.locator("#start-address-ha").is_visible()
+    assert not page.locator("#start-address-ha").is_checked()
+    assert page.locator("#start-takeover").is_disabled()
+    assert not page.locator("#start-local-hint").is_visible()
+    page.locator("#start-source").select_option("local")
+    assert page.locator("#start-local-hint").is_visible()
+    page.locator("#start-address-ha").check()
+    page.locator("#start-managed").uncheck()
+    assert not page.locator("#start-address-ha").is_checked()
+    page.locator("#start-managed").check()
+    page.locator("#start-address-ha").check()
+    page.locator("#start-node").fill("test-proxy")
+    page.get_by_text("Download proxy package", exact=True).wait_for()
+    page.get_by_text("Prepare keys for secrets.yaml", exact=True).click()
+    click("secret-copy")
+    page.wait_for_function("window.proxyCopy === true")
+    fits()
+    with page.expect_download() as package:
+        click("setup-learn_yaml")
+    assert package.value.suggested_filename == "withings.yaml"
+    click("setup")
+    click("discover")
+    click("use-scale")
     page.get_by_text("Prepare keys for secrets.yaml", exact=True).click()
     assert page.locator("#start-source").input_value() == "github"
     assert page.locator("#start-managed").is_checked()
@@ -601,6 +892,13 @@ with sync_playwright() as pw:
         click("setup-yaml")
     assert download.value.suggested_filename.endswith(".yaml")
     page.locator("#setup-access").fill("a" * 64)
+    restored_doc = {"format":"withings-local-roster/1","base":example["base"],"takeover":True,
+                    "address":"02:00:00:00:00:01","identity":"02:00:00:00:00:99"}
+    page.locator("#roster-file").set_input_files({
+        "name":"first-connection.json","mimeType":"application/json","buffer":json.dumps(restored_doc).encode()})
+    page.wait_for_function("() => document.querySelector('withings-local-manager').roster?.takeover === true")
+    page.locator("#setup-node").select_option("lab")
+    page.locator("#setup-access").fill("a" * 64)
     page.locator("#setup-confirm").check()
     fits()
     click("setup-connect")
@@ -608,6 +906,9 @@ with sync_playwright() as pw:
     assert not page.locator("#scale-info").evaluate("el => el.open")
     page.locator("#scale-info summary").click()
     page.get_by_text("Installed · 00", exact=True).wait_for()
+    page.locator("#find-settings > summary").click()
+    click("radio-scan")
+    page.get_by_text("Withings · 00:92", exact=True).wait_for()
     assert not page.locator('[data-cmd="use-scale"]').count()
     click("verify-start")
     page.get_by_text("Weigh once now.", exact=False).wait_for()
@@ -672,6 +973,135 @@ with sync_playwright() as pw:
     page.get_by_text("Synced", exact=True).wait_for(timeout=7000)
     assert queued == ["add"]
     print("PASS M21 single save, live status in Czech and English, no duplicate send")
+    dual = browser.new_page(viewport={"width": 360, "height": 780})
+    dual.set_default_timeout(5000)
+    dual.on("pageerror", lambda e: errors.append(str(e)))
+    dual.set_content("<withings-scale-panel></withings-scale-panel>")
+    dual.add_script_tag(path=str(component / "panel.js"))
+    dual.expose_function("manage", manage)
+    dual.evaluate("""() => {
+      const identity = "02:00:00:00:00:92";
+      window.routed = [];
+      window.second = null;
+      window.managed = false;
+      window.linkedPerson = false;
+      const person = {name:"Eva",birth_date:"1980-03-02",height_cm:175,weight_kg:72,sex:"female"};
+      const members = [{...person, initials:"EVA",id:"a"},{...person,initials:"EV",id:"b"}];
+      document.querySelector("withings-scale-panel").hass = {
+        language: "en", async callWS(msg) {
+          window.routed.push([msg.action, msg.scale || "primary"]);
+          if (msg.type === "withings_local_manager/people") {
+            if (msg.scale) throw Error();
+            if (msg.action === "readings") return {person:"p",total:2,offset:0,
+              rows:[1,2].map(origin=>({at:1798600000,kg:70+origin,origin}))};
+            if (msg.action !== "list" && (!msg.confirmed || msg.revision!=="r")) throw Error();
+            if (msg.action === "link") {
+              if (msg.profiles.join()!=="a,b") throw Error();
+              window.linkedPerson = true;
+            }
+            if (msg.action === "edit") Object.assign(person,msg.fields);
+            if (msg.action === "unlink") window.linkedPerson = false;
+            if (msg.action === "draft") {
+              if (msg.origin !== 2) throw Error();
+              window.prepared = true;
+            }
+            return {revision:"r",people:window.linkedPerson?[{...person,id:"p",members,status:["same",window.prepared?"prepared":"different"]}]:[],
+              choices:window.linkedPerson?[[],[]]:members.map(p=>[p]),candidates:window.linkedPerson?[]:[["a","b"]]};
+          }
+          if (msg.action === "discover_proxy") return [1,2].map(n => ({
+            address:"02:00:00:00:00:0"+n, identity:"02:00:00:00:00:9"+n,
+            age:1, node:"new-node", rssi:-55,
+          }));
+          if (msg.action === "add_second") {
+            if (msg.identity !== identity || !msg.confirmed || msg.scale) throw Error();
+            return window.second = identity;
+          }
+          if (["manage_second","unlink_second"].includes(msg.action)) {
+            if (msg.identity !== identity || !msg.confirmed || msg.scale !== identity) throw Error();
+            if (msg.action === "manage_second") window.managed = true;
+            else window.second = null;
+            return true;
+          }
+          const r = await manage(msg);
+          if (msg.action === "scan") {
+            r.can_add_second = !!msg.include_slots && !window.second;
+            if (msg.scale) Object.assign(r, {identity, address:"02:00:00:00:00:02",local_only:!window.managed,mapped:[]});
+          }
+          if (msg.action === "get") r.second_scale = window.second;
+          return r;
+        }
+      };
+    }""")
+    def dual_click(cmd):
+        dual.locator(f'[data-cmd="{cmd}"]').first.click()
+    dual_click("device")
+    dual_click("setup")
+    dual.locator("#find-settings > summary").click()
+    dual_click("radio-scan")
+    dual_click("add-second")
+    dual.locator("dialog .cancel").click()
+    assert dual.evaluate("window.second") is None
+    dual_click("add-second")
+    dual.locator("dialog .primary").click()
+    dual.locator('[data-cmd="scale-two"][aria-pressed=true]').wait_for()
+    dual.wait_for_function("window.routed.some(([a,s]) => a==='status' && s===window.second)")
+    dual_click("setup")
+    dual.locator("#manage-settings > summary").click()
+    dual.locator("#roster-file").set_input_files({
+        "name":"scale.json", "mimeType":"application/json",
+        "buffer":json.dumps({"format":"withings-local-roster/1","base":{"profiles":[{"initials":"AB"}],"users":[]}}).encode(),
+    })
+    dual_click("confirm-manage")
+    dual.locator("dialog .cancel").click()
+    assert not dual.evaluate("window.managed")
+    dual_click("confirm-manage")
+    dual.locator("dialog .primary").click()
+    dual.wait_for_function("window.managed")
+    dual_click("scale-one")
+    dual.locator('[data-cmd="scale-one"][aria-pressed=true]').wait_for()
+    assert dual.evaluate("window.routed.some(([a,s]) => a==='get' && s==='primary')")
+    assert dual.evaluate("document.body.scrollWidth <= 360")
+    dual_click("device")
+    dual_click("setup")
+    dual.locator("#replace-settings > summary").click()
+    assert dual.locator("#component-source").input_value() == "github"
+    assert dual.locator("#node-address-ha").is_checked() and dual.locator("#node-managed").is_checked()
+    dual_click("scale-two")
+    dual_click("people")
+    dual_click("person-link")
+    dual.locator("dialog .cancel").click()
+    assert not dual.evaluate("window.linkedPerson")
+    dual_click("person-link")
+    dual.locator("dialog .primary").click()
+    dual_click("person-read")
+    dual.get_by_text("Scale 2", exact=False).last.wait_for()
+    assert dual.locator("section").inner_text().count("kg") == 2
+    dual_click("people")
+    dual_click("person-edit")
+    dual.locator("dialog input[name=name]").fill("Eva Nová")
+    dual.locator("dialog .primary").click()
+    dual.locator("section h2").filter(has_text="Eva Nová").wait_for()
+    dual_click("person-draft")
+    dual.locator("dialog .primary").click()
+    dual.get_by_text("Draft ready in HA").wait_for()
+    assert dual.evaluate("document.body.scrollWidth <= 360")
+    dual_click("person-unlink")
+    dual.locator("dialog .primary").click()
+    dual.locator('[data-cmd="person-link"]').wait_for()
+    assert not dual.evaluate("window.linkedPerson")
+    print("PASS M29 mobile comparison, cancellation, confirmation, history, editing and unlink")
+    dual_click("device")
+    dual_click("setup")
+    dual.locator("#unlink-settings > summary").click()
+    dual_click("confirm-unlink")
+    dual.locator("dialog .cancel").click()
+    assert dual.evaluate("!!window.second")
+    dual_click("confirm-unlink")
+    dual.locator("dialog .primary").click()
+    dual.wait_for_function("!window.second")
+    dual.locator('[data-cmd="scale-two"]').wait_for(state="detached")
+    dual.close()
+    print("PASS M28 scan, cancel, bind and switch between independent scale views")
     # A local fixture for secure-context Web Crypto. No external requests.
     permissions.update(writes="profiles", key_source="missing", replace=False)
     click("device")

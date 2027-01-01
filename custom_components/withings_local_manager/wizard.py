@@ -5,6 +5,7 @@ import time
 from uuid import uuid4
 
 from .bridge import ADDRESS
+from .detection import active_profiles
 from .model import Invalid, require
 from .records import GUEST
 
@@ -24,6 +25,47 @@ def validate_address(address, identity=""):
     for value in (address, identity or address):
         require(ADDRESS.fullmatch(value))
         require(value.upper() not in PLACEHOLDERS, "wrong_scale")
+
+
+def proxy_candidates(node, payload):
+    """Keep radio observations separate from the scale selected for sync."""
+    require(payload is not None, "scan_unsupported")
+    parts = payload.split("|")
+    require(len(parts) <= 10 and parts[:2] in (["1", "ok"], ["1", "full"]), "proxy")
+    require(parts[1] == "ok", "scan_full")
+    seen = {}
+    for line in parts[2:]:
+        fields = line.split(",")
+        require(len(fields) == 4, "proxy")
+        address, identity, signal, age = fields
+        require(identity and re.fullmatch(r"-?[0-9]{1,3}", signal)
+                and re.fullmatch(r"[0-9]{1,2}", age), "proxy")
+        require(-127 <= int(signal) <= 20 and int(age) < 65, "proxy")
+        validate_address(address, identity)
+        key = (address.upper(), identity.upper())
+        row = dict(node=node, address=key[0], identity=key[1], rssi=int(signal), age=int(age))
+        if key not in seen or row["age"] <= seen[key]["age"]:
+            seen[key] = row
+    return disambiguate(seen.values())
+
+
+def disambiguate(rows):
+    """Never select by signal strength when either address is ambiguous."""
+    rows = list(rows)
+    identities = {}
+    addresses = {}
+    for row in rows:
+        if row["identity"]:
+            identities.setdefault(row["identity"], set()).add(row["address"])
+            addresses.setdefault(row["address"], set()).add(row["identity"])
+    for row in rows:
+        if row["identity"] and (
+            len(identities[row["identity"]]) > 1 or len(addresses[row["address"]]) > 1
+        ):
+            row["conflict"] = True
+    return sorted(rows, key=lambda row: (
+        row["age"] if row["age"] is not None else float("inf"), -row["rssi"]
+    ))
 
 
 def candidates(infos):
@@ -74,7 +116,7 @@ def candidates(infos):
                     if rank(old) < rank(row):
                         row.update(rssi=old["rssi"], age=old["age"])
             seen[address] = row
-    return sorted(seen.values(), key=rank)
+    return disambiguate(seen.values())
 
 
 async def read_scale_status(bridge):
@@ -123,7 +165,7 @@ def verify_reading(runtime, msg, connection):
     """Observe the normal history consumer. Never pull, ACK or start a BLE operation here."""
     history = runtime["history"]
     bridge = history.bridge
-    profiles = {p["id"]: p["name"] for p in bridge.data["base"]["profiles"]}
+    profiles = {p["id"]: p["name"] for p in active_profiles(history)}
     now = time.monotonic()
     if msg["action"] == "verify_start":
         require(

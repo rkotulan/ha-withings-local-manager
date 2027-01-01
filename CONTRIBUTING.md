@@ -34,7 +34,7 @@ To reproduce the packages locally, run `python tools/package.py packages` from t
 
 ## Publish on GitHub
 
-- [ ] Create a `vX.Y.Z` tag on the verified `main` commit and push only that tag. For example, version `0.15.0` uses `v0.15.0`. A version mismatch fails the `package` job.
+- [ ] Create a `vX.Y.Z` tag on the verified `main` commit and push only that tag. For example, version `0.16.0` uses `v0.16.0`. A version mismatch fails the `package` job.
 - [ ] In **Actions → Checks**, select the tag run and check its commit SHA. After it passes, download `withings-local-<SHA>` and extract the outer artifact.
 - [ ] In the extracted directory run `sha256sum --check SHA256SUMS.txt`. In PowerShell, compare `Get-FileHash -Algorithm SHA256 -Path *.zip` with the corresponding entry in `SHA256SUMS.txt`.
 - [ ] In **Releases**, draft a release for the existing tag. Use the changelog entry for this version and attach `withings-local-manager-<version>.zip`, `body-smart-esphome-<version>.zip` and `SHA256SUMS.txt`. Keep both ZIPs intact. Verify that ESPHome can fetch the components from the new tag before publishing. Keep private firmware out of the release.

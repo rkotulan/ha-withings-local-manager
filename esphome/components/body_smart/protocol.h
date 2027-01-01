@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "../withings_manager/models.h"
 
 namespace esphome::body_smart {
 using Buffer = std::vector<uint8_t>;
@@ -121,7 +122,8 @@ struct Identity {
   }
 };
 
-inline constexpr std::array<uint16_t, 11> METRICS = {1, 8, 76, 77, 88, 11, 170, 226, 227, 6, 5};
+using ScaleModel = withings_manager::WBS13;
+inline constexpr auto METRICS = ScaleModel::metrics;
 struct Reading {
   uint32_t user, time;
   std::array<float, METRICS.size()> values;
@@ -181,6 +183,7 @@ class Batch {
         if (exponent < -6 || exponent > 6) return false;
         const float value = static_cast<int32_t>(number(p)) * std::pow(10.0f, float(exponent));
         if (!std::isfinite(value) || value < 0) return false;
+        if (*i == METRICS[5] && value == 0) return true;  // No usable pulse.
         auto& slot = rows[current_].values[i - METRICS.begin()];
         if (std::isfinite(slot) && slot != value) return false;
         slot = value;

@@ -7,12 +7,16 @@
 #include "roster_check.h"
 
 namespace esphome::withings_manager {
-class Manager : public Component, public Control {
+class ScaleControl : public Control {
  public:
   HistoryStore history_store;
   HistoryStore member_store{"members"};
   bool persist_history = false;
   void enable_persistence() { persist_history = true; }
+};
+
+class Manager : public Component, public ScaleControl {
+ public:
   void setup() override {
     job.check_profiles = check_roster;
     this->set_interval(1000, [this]() { tick(millis()); });

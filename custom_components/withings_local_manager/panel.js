@@ -1,7 +1,9 @@
 // Bundled with the integration. No network connections outside the HA session.
+const VERSION = "0.16.0";
 const API = "withings_local_manager/manage";
 const FORMAT = "withings-local-manager/1";
 const LOCAL_MAP = "withings-local-mapping/1";
+const DEFAULT_MODEL = {code: "WBS13", name: "Body Smart", tested_firmware: 1311};
 const CARD =
   "type: custom:body-composition-card\nmanaged: withings\nlanguage: auto\ndays: 7\n";
 const weightFormat = new Intl.NumberFormat("en-US", {
@@ -69,6 +71,9 @@ label{font-size:14px}input[type=checkbox]{accent-color:var(--accent);width:19px;
 [hidden]{display:none!important}.empty{text-align:center;padding:35px 20px}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:rgba(38,169,152,.08);border-radius:10px}
 .candidate{padding:14px 0;border-bottom:1px solid var(--rule);font-size:14px}
+.scales{margin:14px 0 0;padding:4px;gap:4px;border:1px solid var(--rule);border-radius:16px}
+.scales button{flex:1;background:transparent}
+.scales button[aria-pressed=true]{color:var(--primary-text-color);background:color-mix(in srgb,#15afa0 20%,transparent);box-shadow:inset 0 0 0 1px #15afa0}
 .candidate:last-child{border-bottom:0}
 .candidate code{font-size:14px;letter-spacing:.02em}
 #nearby{margin-top:10px}
@@ -82,6 +87,20 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:rgba(38,
 .http-warning input[type=checkbox]{flex:none;margin:1px 10px 0 0}
 .key-dialog{width:min(440px,calc(100vw - 28px));max-width:none;max-height:calc(100dvh - 36px);padding:24px;border:1px solid var(--rule);border-radius:22px;background:var(--card-background-color,#fff);color:inherit;box-shadow:0 20px 70px #0004;overscroll-behavior:contain}
 .key-dialog::backdrop{background:rgba(6,15,22,.58);backdrop-filter:blur(4px)}
+.key-dialog.capture{width:min(640px,calc(100vw - 24px));padding:20px;overflow-wrap:anywhere}
+.key-dialog.capture h2{margin-bottom:14px}
+.key-dialog.capture p{margin:12px 0}
+.key-dialog.capture .actions{position:sticky;bottom:-20px;background:var(--card-background-color,#fff);border-top:1px solid var(--rule);padding:14px 0;margin:6px 0 -12px}
+.capture .member{padding:12px 0;border-top:1px solid var(--rule)}
+.capture .member .chip{margin:0 0 0 auto;white-space:nowrap;font-size:13px}
+.capture .member label b{min-width:0}
+.capture .member label:has(input:checked) .chip{color:white;background:var(--accent)}
+.capture .source{border-left:3px solid #e39222;padding-left:9px}
+.capture .source.match{border-color:#15afa0}
+.capture .member label{display:flex;align-items:center;gap:10px;font-weight:600;cursor:pointer}
+.capture .member input{flex:none}
+.capture dl{display:grid;grid-template-columns: minmax(78px,27%) 1fr;gap:5px 12px;font-size:14px;margin:9px 0 0}
+.capture dt,.capture del{color:var(--ink)}.capture dd{margin:0}.capture button:disabled{opacity:.5;cursor:default}
 .key-dialog h2{font-size:21px;line-height:1.3;letter-spacing:-.3px}
 .key-dialog .key-icon{display:grid;place-items:center;flex:none;width:46px;height:46px;border-radius:15px;background:rgba(32,174,157,.14);color:color-mix(in srgb,#15afa0 66%,currentColor)}
 .key-dialog .heading{display:flex;align-items:center;gap:14px}
@@ -94,6 +113,17 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:rgba(38,
 .key-dialog button:focus-visible{outline:2px solid color-mix(in srgb,#15afa0 66%,currentColor);outline-offset:2px}
 .key-dialog .cancel{background:rgba(90,145,163,.08)}
 .key-dialog .cancel:hover{background:rgba(90,145,163,.12)}
+.steps{display:flex;gap:6px;margin:12px 0 16px}
+.steps span{height:5px;border-radius:4px;background:var(--rule);flex:1}
+.steps .done{background:#22ad9e}
+.guide small{font-weight:600;letter-spacing:.04em}
+
+.key-dialog.enroll .grid{gap:10px;margin:10px 0}
+.key-dialog.enroll .target{margin:12px 0;padding:9px 12px}
+.key-dialog.enroll .actions{margin-top:16px}
+.key-dialog.enroll p{font-size:14px;margin-top:8px}
+.key-dialog.enroll .metrics{display:flex;align-items:flex-start}
+.key-dialog.enroll .metrics input{flex:none;margin:1px 9px 0 0}
 @media(max-width:420px){.key-dialog{padding:18px}.key-dialog h2{font-size:19px}.key-dialog button{padding-inline:12px}.key-dialog .actions{gap:10px}}
 .fold{border-top:1px solid var(--rule);padding:0}
 .fold>summary{list-style:none;padding:14px 0;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:12px}
@@ -127,6 +157,7 @@ class WithingsManager extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this.checkRun = 0;
+    this.scanRun = 0;
     this.tab = "profiles";
     this.shadowRoot.addEventListener("click", (event) => {
       const b = event.target.closest("button[data-cmd]");
@@ -143,6 +174,8 @@ class WithingsManager extends HTMLElement {
       if (!this.busy) this.save(new FormData(event.target));
     });
     this.shadowRoot.addEventListener("input", ({ target }) => {
+      if (["start-access", "setup-access"].includes(target.id))
+        this.resetRadio();
       const fields = {
         "start-address": "start-identity",
         "ble-address": "scale-identity",
@@ -162,13 +195,49 @@ class WithingsManager extends HTMLElement {
       if (box) box.innerHTML = this.nearbyList(this.discovery);
     });
     this.shadowRoot.addEventListener("change", (event) => {
-      if (event.target.type === "checkbox" && this.editor)
+      if (["start-proxy", "setup-node"].includes(event.target.id)) {
+        this.shadowRoot.querySelector("#start-access,#setup-access").value = "";
+        this.resetRadio();
+      }
+      if (event.target.id === "start-source")
+        this.shadowRoot.getElementById("start-local-hint").hidden = event.target.value !== "local";
+      if (["start-managed", "node-managed", "start-address-ha"].includes(event.target.id)) {
+        const get = (id) => this.shadowRoot.getElementById(id);
+        const start = event.target.id.startsWith("start-");
+        const option = get(start ? "start-address-ha" : "node-address-ha");
+        if (option) {
+          const enabled = get(start ? "start-managed" : "node-managed").checked;
+          option.disabled = !enabled;
+          option.closest("div").hidden = !enabled;
+          if (!enabled) option.checked = false;
+          if (start) {
+            const takeover = get("start-takeover");
+            takeover.disabled = !option.checked;
+            if (takeover.disabled) takeover.checked = false;
+          }
+        }
+      }
+      if (event.target.id === "receive-details" && this.editor)
+        this.editor.screens = event.target.checked ? ["weight", "heart_rate"] : ["weight"];
+      else if (event.target.closest("#screens") && event.target.type === "checkbox" && this.editor)
         this.command("toggle", event.target.value);
       if (event.target.id === "trust-http") {
         const input = this.shadowRoot.getElementById("association");
         input.value = "";
         input.disabled = !event.target.checked;
         this.shadowRoot.getElementById("key-entry").hidden = input.disabled;
+      }
+      if (event.target.id === "start-shared") {
+        const shared = event.target.checked;
+        const get = (id) => this.shadowRoot.getElementById(id);
+        for (const element of this.shadowRoot.querySelectorAll("[data-shared]"))
+          element.hidden = element.dataset.shared !== String(shared);
+        const node = get("start-node");
+        node.value = shared ? "" : node.defaultValue;
+        node.placeholder = shared ? "bluetooth-proxy" : "";
+        if (get("secret-status")) get("secret-status").textContent = "";
+        if (get("start-key")) get("start-key").value = "";
+        node.focus();
       }
       if (event.target.id === "start-managed") {
         const managed = event.target.checked;
@@ -180,6 +249,7 @@ class WithingsManager extends HTMLElement {
         }
       }
       if (event.target.id === "upload") this.importFile(event.target.files[0]);
+      if (event.target.id === "android-log") this.readAndroid(event.target);
       if (event.target.id === "person")
         this.records("list", { source: event.target.value, offset: 0 });
       if (event.target.id === "history-file") this.importHistory(event.target);
@@ -208,6 +278,18 @@ class WithingsManager extends HTMLElement {
     }
     if (error && !error.hidden) this.error(error.dataset.code);
   }
+  callWS(message) {
+    return this._hass.callWS(this.scale ? { ...message, scale: this.scale } : message);
+  }
+  switcher() {
+    const second = this.data?.second_scale;
+    if (!second || this.editor || !this.selectScale) return "";
+    const t = this.t.bind(this);
+    return `<div class="row scales" role="group" aria-label="${t("Váhy", "Scales")}">
+      <button data-cmd="scale-one" aria-pressed="${!this.scale}">${t("Váha 1", "Scale 1")}</button>
+      <button data-cmd="scale-two" aria-pressed="${!!this.scale}">${t("Váha 2", "Scale 2")} · ${esc(second.slice(-5))}</button>
+    </div>`;
+  }
   t(cs, en) {
     return this.lang === "cs" ? cs : en;
   }
@@ -224,7 +306,7 @@ class WithingsManager extends HTMLElement {
     if (this.busy) return;
     this.busy = true;
     try {
-      this.data = await this._hass.callWS({
+      this.data = await this.callWS({
         type: API,
         watch: this.tab !== "backups" || ["restore", "import"].includes(action),
         include_scale_backup: true,
@@ -233,8 +315,16 @@ class WithingsManager extends HTMLElement {
         ...params,
       });
       this.editor = null;
+      if (["edit_reader","edit"].includes(action) && (this.isReader(params.target) || params.prepare_member) && this.reviewReaders()) {
+        this.command("review-readers");
+        return;
+      }
       if (["restore", "import"].includes(action)) this.tab = "profiles";
       this.render();
+      if (this.openDevice && this.data.linked) {
+        this.openDevice = false;
+        this.command("device");
+      }
     } catch (error) {
       this.error(error.code);
     } finally {
@@ -244,9 +334,23 @@ class WithingsManager extends HTMLElement {
   error(code) {
     const t = this.t.bind(this);
     const messages = {
+      takeover_yaml: t("Vyber klíč v ESP32 a předávání adres z HA.", "Select key storage on ESP32 and addresses from HA."),
+      member_count: t("Počet osob na váze musí odpovídat seznamu. Pokud někdo chybí, vrať se do Profilů.", "The number of users on the scale must match the list. Return to Profiles if anyone is missing."),
+      incomplete: t("Seznam není úplný. Vyřeš nové uživatele a zkontroluj návrhy v Profilech.", "The roster is incomplete. Resolve new users and check drafts in Profiles."),
+      capture_invalid: t("Soubor není platný záznam Android BTSnoop ani podporovaný ZIP.", "Choose a valid Android BTSnoop log or supported bugreport ZIP."),
+      capture_missing: t("ZIP neobsahuje btsnoop_hci.log ani jeho předchozí verzi.", "The ZIP has no btsnoop_hci.log or previous log."),
+      capture_size: t("Podporujeme log do 64 MiB a běžný ZIP do 512 MiB.", "Use a log up to 64 MiB or a standard ZIP up to 512 MiB."),
+      capture_zip: t("Prohlížeč neumí rozbalit tento ZIP. Vyber přímo btsnoop_hci.log.", "This browser cannot unpack the ZIP. Select btsnoop_hci.log directly."),
+      capture_incomplete: t("Chybí úplný potvrzený přenos profilů a obrazovek. Samotné vážení nestačí.", "No complete acknowledged transfer of profiles and screens. A weigh-in alone is insufficient."),
+      capture_screen: t("Přenos obsahuje nepodporované obrazovky. Nelze bezpečně obnovit pořadí.", "The transfer contains unsupported screens. Their order cannot be restored safely."),
+      capture_model: t("Tento import je ověřený pro Body Smart s firmwarem 1311.", "This import is verified for Body Smart firmware 1311."),
+      capture_full: t("Po sloučení by bylo více než osm profilů. Vyber méně osob.", "The merged draft would exceed eight profiles. Select fewer people."),
+      capture_worker: t("Čtečku se nepodařilo spustit nebo zpracování trvalo příliš dlouho.", "The reader could not start or took too long."),
       key_encryption: t("Klíč se nepodařilo zašifrovat. Zkus HA otevřít přes HTTPS.", "Could not encrypt the key. Try opening HA over HTTPS."),
       key_format: t("Zadej přesně 32 tisknutelných znaků ASCII bez mezer.", "Enter exactly 32 printable ASCII characters without spaces."),
       key_storage: t("Uložení klíče nelze potvrdit. Ověř spojení a stav ESP32.", "Could not confirm key storage. Check the connection and ESP32 status."),
+      scan_unsupported: t("Tato proxy nepodporuje místní hledání. Použij Bluetooth v HA nebo aktualizuj firmware proxy.", "This proxy cannot scan directly. Use HA Bluetooth or update the proxy firmware."),
+      scan_full: t("Proxy zachytila příliš mnoho vah. Počkej minutu a probuď jen svou váhu.", "Too many scales nearby. Wait a minute and wake only your scale."),
       wrong_scale: t(
         "Ověř obě adresy váhy. Nepoužívej zástupné hodnoty.",
         "Check both scale addresses. Do not use placeholders.",
@@ -306,6 +410,7 @@ class WithingsManager extends HTMLElement {
         "Wait for the previous request to finish.",
       ),
       same: t("Žádné změny k přenosu.", "No changes to send."),
+      same_time: t("Profil už v tento okamžik má jiné měření. Ověř vybranou osobu.", "This profile already has a reading at that time. Check the selected person."),
       duplicate: t(
         "Tyto iniciály už někdo používá.",
         "These initials are taken.",
@@ -344,18 +449,20 @@ class WithingsManager extends HTMLElement {
     this.shadowRoot.querySelector(".key-dialog")?.close();
     this.stopSetupChecks();
     this.watchProfiles();
+    const model = this.data?.model || DEFAULT_MODEL;
     const t = this.t.bind(this);
     this.shadowRoot.innerHTML = `<style>${css}</style><header><button aria-label="Menu" data-cmd="menu">☰</button><b>Withings Local</b></header>
-    <main><small>WITHINGS · WBS13</small><h1>Body Smart</h1>
-    ${this.tab === "profiles" && !this.editor ? `<p class="hint">${t("Profily se zálohují v Home Assistantu. Stav přenosu najdeš u každého profilu.", "Home Assistant backs up profiles. Each profile shows its transfer status.")}</p>` : ""}
+    <main><small>WITHINGS · ${esc(model.code)}</small><h1>${esc(model.name)}</h1>${this.switcher()}
+    ${this.tab === "profiles" && !this.editor && this.data?.profiles.length && !this.data.detection?.local_only ? `<p class="hint">${t("Profily se zálohují v Home Assistantu. Stav přenosu najdeš u každého profilu.", "Home Assistant backs up profiles. Each profile shows its transfer status.")}</p>` : ""}
     <div role="alert" id="error" class="error" hidden></div>
-    ${this.data ? (this.editor ? this.form() : `<nav>${this.navigation()}</nav>${this.tab === "setup" ? this.setupPage() : this.tab === "device" ? this.devicePage() : this.tab === "records" ? this.recordsPage() : this.tab === "profiles" ? this.profiles() : this.backups()}`) : ""}
+    ${this.data ? (this.editor ? this.form() : `<nav>${this.navigation()}</nav>${this.tab === "people" ? this.peoplePage() : this.tab === "setup" ? this.setupPage() : this.tab === "device" ? this.devicePage() : this.tab === "records" ? this.recordsPage() : this.tab === "profiles" ? this.profiles() : this.backups()}`) : ""}
     </main>`;
   }
   navigation() {
     const t = this.t.bind(this);
     const tabs = {
-      profiles: t("Profily", "Profiles") + " · " + this.data.profiles.length,
+      profiles: t("Profily", "Profiles") + " · " + this.household().length,
+      ...(this.data.second_scale ? {people:t("Osoby", "People")} : {}),
       backups: t("Zálohy", "Backups") + " · " + this.data.backups.length,
     };
     if (this.data.linked)
@@ -394,7 +501,17 @@ class WithingsManager extends HTMLElement {
       ),
     };
     if (!labels[info.compatibility]) return "";
-    return `<p class="hint">${labels[info.compatibility]} ${esc(info.firmware || "")} · ${t("Správce", "Manager")} 0.15.0</p>`;
+    return `<p class="hint">${labels[info.compatibility]} ${esc(info.firmware || "")} · ${t("Správce", "Manager")} ${VERSION}</p>`;
+  }
+  addressFields(info, first) {
+    const t = this.t.bind(this);
+    return `<details class="end" id="manual-addresses">
+      <summary>${t("Adresy váhy a ruční zadání", "Scale addresses and manual entry")}</summary>
+      <div class="grid">
+        <label>${t("Bluetooth adresa váhy", "Scale Bluetooth address")}<input id="${first ? "start-address" : "ble-address"}" maxlength="17" placeholder="XX:XX:XX:XX:XX:XX" value="${esc(info.address || this.roster?.address || "")}"></label>
+        <label>${t("Interní adresa, jen pokud se liší", "Internal address, only if different")}<input id="${first ? "start-identity" : "scale-identity"}" maxlength="17" value="${esc(info.identity || this.roster?.identity || "")}"></label>
+      </div>
+    </details>`;
   }
   firmwareForm(info) {
     const t = this.t.bind(this);
@@ -402,62 +519,89 @@ class WithingsManager extends HTMLElement {
     <p class="hint">${t("Pro samostatný NodeMCU-32S. Připrav secrets.yaml, soubor vygeneruj a nahraj v ESPHome. Obsahuje ID členů. Zachovej původní konfiguraci sdílené proxy. Pro místní sestavení zkopíruj složku esphome/components vedle YAML.", "For a standalone NodeMCU-32S. Prepare secrets.yaml, generate the file and install it in ESPHome. It contains member IDs. Preserve the existing shared proxy configuration. For local builds, copy the esphome/components folder next to the YAML.")}</p>
     <div class="grid">
       <label>${t("Název nového uzlu", "New node name")}<input id="new-node" maxlength="31" value="${info.linked ? "body-smart-new" : "body-smart-lab"}"></label>
-      <label>${t("Zdroj komponent", "Component source")}<select id="component-source"><option value="local">${t("Místní složka components", "Local components folder")}</option><option value="github" selected>GitHub · v0.15.0</option></select></label>
-      <label>${t("Bluetooth adresa váhy", "Scale Bluetooth address")}<input id="ble-address" value="${esc(info.address || "")}" placeholder="XX:XX:XX:XX:XX:XX" maxlength="17"></label>
-      <label>${t("Ověřená interní adresa, jen pokud se liší", "Verified internal address, only if different")}<input id="scale-identity" value="${esc(info.identity || "")}" maxlength="17"></label>
+      ${this.sourceOption("component-source")}
     </div>
+    ${info.linked ? this.addressFields(info, false) : ""}
     <label>${t("Oprávnění po instalaci", "Access after installation")}<select id="writes">
-      <option value="none">${t("Pouze čtení měření", "Read measurements only")}</option>
+      ${this.discovery?.managed_second ? "" : `<option value="none">${t("Pouze čtení měření", "Read measurements only")}</option>`}
       <option value="screens">${t("Čtení a změny obrazovek", "Read and edit screens")}</option>
       <option value="profiles">${t("Čtení, obrazovky a profily", "Read, edit screens and profiles")}</option>
     </select></label>
     <p class="hint">${t("S povoleným zápisem může Uložit zařadit změny do fronty pro další vážení. Oprávnění změníš novým sestavením firmwaru.", "With writes enabled, Save can queue changes for the next weigh-in. Rebuild firmware to change permissions.")}</p>
     ${this.keyOption("node-managed")}
+    ${this.addressOption("node-address-ha")}
     <label><input id="enable-pair" type="checkbox">${t("Povolit ruční párování v HA", "Allow manual pairing in HA")}</label><br>
     <label><input id="flash" type="checkbox">${t("Uchovat čekající měření při restartu ESP32", "Keep queued readings across ESP32 restarts")}</label>
     <p class="hint">${t("Ukládá ID a měření do flash bez dodatečného šifrování.", "Stores IDs and readings in flash without additional encryption.")}</p>
     ${button("setup-yaml", t("Stáhnout YAML", "Download YAML"))}</details>`;
   }
-  keyOption(id) {
-    return `<label><input type="checkbox" id="${id}" checked>${this.t("Zadat klíč váhy až po propojení v HA (Váha → Asociační klíč)", "Enter the scale key after linking in HA (Scale → Association key)")}</label><br>`;
+  sourceOption(id) {
+    const t = this.t.bind(this);
+    return `<label>${t("Zdroj komponent", "Component source")}<select id="${id}">
+      <option value="local">${t("Místní složka components", "Local components folder")}</option>
+      <option value="github" selected>GitHub · v${VERSION}</option>
+    </select></label>`;
   }
-  firstForm(info) {
+  keyOption(id) {
+    return `<label><input type="checkbox" id="${id}" checked ${this.data.second_scale ? "disabled" : ""}>${this.t("Zadat klíč váhy až po propojení v HA (Váha → Asociační klíč)", "Enter the scale key after linking in HA (Scale → Association key)")}</label><br>`;
+  }
+  addressOption(id, auto = false) {
+    if (this.data.second_scale)
+      return `<label><input id="${id}" type="checkbox" checked disabled>${this.t("Adresy a profily obou vah z HA", "Both scales use addresses and profiles from HA")}</label>`;
+    const managed = id === "node-address-ha";
+    return `<div><label><input id="${id}" type="checkbox" ${auto ? "checked" : ""}>${this.t("Předávat adresy váhy z HA", "Supply scale addresses from HA")}</label>
+      <p class="hint">${managed
+        ? this.t("Proxy načte adresy i potvrzené profily z HA. Změny profilů nevyžadují nový firmware.", "The proxy gets both addresses and confirmed profiles from HA. Profile changes need no firmware rebuild.")
+        : this.t("Po restartu čeká ESP32 na adresy od Manageru. Při připojení ověř obě adresy.", "After restart, ESP32 waits for addresses from Manager. Verify both addresses when linking.")}</p></div>`;
+  }
+  firstForm(info, guided = false) {
     const t = this.t.bind(this);
     const existing = info.linked;
     const node = existing ? "body-smart-new" : "body-smart-start";
-    return `<section><h2>${t("Připojit bez úplné zálohy", "Connect without a full backup")}</h2>
+    return `<section><h2>${guided ? t("Příprava proxy", "Prepare the proxy") : t("Připojit bez úplné zálohy", "Connect without a full backup")}</h2>
     <p class="hint">${t("Pro aktivovanou váhu se známým klíčem. Členy přiřadíš podle nového vážení. Do váhy se nezapisují profily ani obrazovky.", "For an activated scale with an existing key. Link each person using a fresh weigh-in. Profiles and screens on the scale stay unchanged.")}</p>
-    ${!existing && !this.roster && !this.data.profiles.length ? button("add", t("Vytvořit první profil", "Create first profile")) : ""}
-    <h3>1 · ESPHome</h3>
+    ${guided ? `<p class="hint">${t("Pro automatické rozpoznání uživatelů použij komponenty ze stejného vydání jako správce.", "For automatic user detection, use components from the same release as the manager.")}</p>` : ""}
+    ${guided ? "" : "<h3>1 · ESPHome</h3>"}
+    <label><input id="start-shared" type="checkbox">${t("Použít stávající Bluetooth proxy", "Use an existing Bluetooth proxy")}</label>
     <div class="grid">
-      <label>${t("Název samostatného ESP32", "Dedicated ESP32 name")}<input id="start-node" maxlength="31" value="${node}"></label>
-      <label>${t("Bluetooth adresa váhy", "Scale Bluetooth address")}<input id="start-address" maxlength="17" placeholder="XX:XX:XX:XX:XX:XX" value="${esc(info.address || this.roster?.address || "")}"></label>
-      <label>${t("Interní adresa, jen pokud se liší", "Internal address, only if different")}<input id="start-identity" maxlength="17" value="${esc(info.identity || this.roster?.identity || "")}"></label>
-      <label>${t("Zdroj komponent", "Component source")}<select id="start-source"><option value="local">${t("Místní složka components", "Local components folder")}</option><option value="github" selected>GitHub · v0.15.0</option></select></label>
+      <label>${t("Název uzlu ESPHome", "ESPHome node name")}<input id="start-node" maxlength="31" value="${node}"></label>
+      ${this.sourceOption("start-source")}
     </div>
-    <p class="hint">${t("Při výběru místního zdroje zkopíruj složku esphome/components vedle YAML. Použij nový uzel NodeMCU-32S. V secrets.yaml ponech wifi_ssid a wifi_password. Další položky připrav níže.", "For local builds, copy the esphome/components folder next to the YAML. Use a new NodeMCU-32S node. Keep wifi_ssid and wifi_password in secrets.yaml and prepare the remaining entries below.")}</p>
+    <p class="hint" data-shared="false">${t("Pro nový uzel NodeMCU-32S ponech v secrets.yaml wifi_ssid a wifi_password.", "For a new NodeMCU-32S node, keep wifi_ssid and wifi_password in secrets.yaml.")}</p>
+    <p class="hint" data-shared="true" hidden>${t("Zadej stávající název proxy z ESPHome. Potřebuješ ESP32 s ESP-IDF, šifrovaným API a jedním volným Bluetooth spojením. Pro proxy bez komponenty Withings Local.", "Enter the current ESPHome node name. Use an ESP32 with ESP-IDF, encrypted API and one free Bluetooth connection. For proxies without Withings Local.")}</p>
+    <p class="hint" id="start-local-hint" hidden>${t("U místního zdroje zkopíruj esphome/components vedle hlavního YAML.", "For local builds, copy esphome/components next to the main YAML.")}</p>
+    ${existing ? this.addressFields(info, true) : ""}
     ${this.keyOption("start-managed")}
+    ${this.addressOption("start-address-ha", guided)}
+    <label><input id="start-takeover" type="checkbox" ${guided ? "" : "disabled"}>${t("Povolit pozdější převzetí správy v HA (experimentální)", "Allow later takeover in HA (experimental)")}</label>
+    <p class="hint">${t("Vyžaduje klíč v ESP32 a adresy z HA. Zápis povolíš až po kontrole všech osob.", "Requires key storage on ESP32 and addresses from HA. Writes require a separate review of all users.")}</p>
     ${
       navigator.clipboard?.writeText
         ? `<details><summary>${t("Připravit klíče pro secrets.yaml", "Prepare keys for secrets.yaml")}</summary>
-    <p class="hint">${t("Jen pro nový uzel. Kód správce a klíč API vzniknou v prohlížeči. Asociační klíč váhy zůstane mimo zprávy správce i stažený YAML. Zkopírované hodnoty vlož do secrets.yaml, nepřepisuj jiné klíče a vymaž schránku.", "For a new node only. Your browser creates the access code and API key. The scale key stays out of manager requests and downloaded YAML. Append the copied entries to secrets.yaml, keep other keys intact and clear the clipboard.")}</p>
+    <p class="hint" data-shared="false">${t("Kód správce a klíč API vzniknou v prohlížeči.", "Your browser creates the access code and API key.")}</p>
+    <p class="hint" data-shared="true" hidden>${t("Stávající klíč API zůstane stejný. Prohlížeč připraví kód správce.", "Your existing API key stays unchanged. The browser generates a manager access code.")}</p>
+    <p class="hint">${t("Asociační klíč váhy zůstane mimo zprávy správce i stažený YAML. Položky přidej do secrets.yaml, nepřepisuj jiné klíče a vymaž schránku.", "The scale key stays out of manager requests and downloaded YAML. Append the entries to secrets.yaml, keep other keys intact and clear the clipboard.")}</p>
     <label hidden>${t("Stávající asociační klíč váhy (32 znaků)", "Existing scale association key (32 characters)")}<input type="password" id="start-key" autocomplete="off"></label>
     <div class="end">${button("secret-copy", t("Vytvořit a zkopírovat položky", "Generate and copy entries"))}</div>
     <p id="secret-status" role="status"></p></details>`
         : `<p class="hint">${t("Pro přípravu klíčů otevři HA přes HTTPS s přístupem ke schránce. Jinak je vyplň přímo v ESPHome podle staženého YAML.", "To prepare credentials open HA over HTTPS with clipboard access, or supply them directly in ESPHome using the downloaded YAML.")}</p>`
     }
-    <div class="end">${button("setup-learn_yaml", t("Stáhnout YAML pro ESP32", "Download ESP32 YAML"))}</div>
-    <p class="hint end">${t("Nainstaluj YAML v ESPHome, přidej šifrovaný uzel do HA a obnov seznam. Potom znovu ověř adresy.", "Install the YAML in ESPHome, add the encrypted node to HA, refresh devices and check the addresses again.")}</p>
-    ${
-      !existing && info.nodes.length
-        ? `<h3>2 · Home Assistant</h3>
-    <div class="grid"><label>ESPHome<select id="start-proxy"><option value="">${t("Vyber nový uzel", "Choose new node")}</option>${info.nodes.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("")}</select></label>
-    <label>${t("Kód správce", "Manager access code")} · …_wlm_access<input type="password" id="start-access" autocomplete="off" maxlength="64"></label></div>
-    <label><input id="start-confirm" type="checkbox">${t("Ověřil jsem, že uzel patří této váze.", "I verified the node belongs to this scale.")}</label>
-    <div class="end">${button("setup-start", t("Připojit pro čtení", "Connect for reading"), "", "primary")}</div>`
-        : ""
-    }
+    <div class="end">${button("setup-learn_yaml", `<span data-shared="false">${t("Stáhnout YAML pro ESP32", "Download ESP32 YAML")}</span><span data-shared="true" hidden>${t("Stáhnout balíček pro proxy", "Download proxy package")}</span>`)}</div>
+    <p class="hint end" data-shared="false">${t("Nainstaluj YAML v ESPHome, přidej šifrovaný uzel do HA a obnov seznam. Potom znovu ověř adresy.", "Install the YAML in ESPHome, add the encrypted node to HA, refresh devices and check the addresses again.")}</p>
+    <div data-shared="true" hidden>
+      <p class="hint">${t("Stažený soubor ulož do podsložky packages vedle YAML proxy. Do hlavního YAML přidej tyto řádky. Pokud už máš packages, přidej jen druhý řádek.", "Save the download in a packages subfolder next to the proxy YAML. Add these lines to the main YAML. If packages already exists, add only the second line.")}</p>
+      <pre style="white-space:pre-wrap;overflow-wrap:anywhere">packages:
+  withings: !include packages/withings.yaml</pre>
+      <p class="hint">${t("Ověř konfiguraci, nahraj firmware proxy a obnov seznam zařízení.", "Validate the configuration, install the proxy firmware and refresh the device list.")}</p>
+    </div>
+    ${!guided && !existing && info.nodes.length ? this.startConfirmation() : ""}
     </section>`;
+  }
+  startConfirmation(guided = false) {
+    const t = this.t.bind(this);
+    return `${guided ? "" : "<h3>2 · Home Assistant</h3>"}
+    <label><input id="start-confirm" type="checkbox">${t("Ověřil jsem, že uzel patří této váze.", "I verified the node belongs to this scale.")}</label>
+    <div class="end">${button("setup-start", t("Připojit pro čtení", "Connect for reading"), "", "primary")}</div>`;
   }
   async copySecrets() {
     const get = (id) => this.shadowRoot.getElementById(id);
@@ -480,10 +624,10 @@ class WithingsManager extends HTMLElement {
       const access = Array.from(random(), (v) =>
         v.toString(16).padStart(2, "0"),
       ).join("");
-      const api = btoa(String.fromCharCode(...random()));
+      const shared = get("start-shared").checked;
       const lines = [
         ["wlm_access", access],
-        ["api_encryption_key", api],
+        ...(shared ? [] : [["api_encryption_key", btoa(String.fromCharCode(...random()))]]),
         ...(managed ? [] : [["scale_association_key", key.value]]),
       ].map(([k, v]) => `${prefix}_${k}: ${JSON.stringify(v)}`);
       await navigator.clipboard.writeText(lines.join("\n") + "\n");
@@ -492,6 +636,7 @@ class WithingsManager extends HTMLElement {
         "Copied. Save in secrets.yaml and use the same node name for the YAML.",
       );
       get("start-node").readOnly = true;
+      get("start-shared").disabled = true;
     } catch {
       status.textContent = this.t(
         "Otevři HA přes HTTPS a povol schránku. Klíče můžeš zadat přímo v ESPHome podle názvů v YAML.",
@@ -509,7 +654,7 @@ class WithingsManager extends HTMLElement {
     <div class="grid"><label>${t("Testovací uzel", "Lab node")}<input id="lab-node" value="body-smart-check" maxlength="31"></label>
     <label>${t("Bluetooth adresa testovací váhy", "Test scale Bluetooth address")}<input id="lab-address" placeholder="XX:XX:XX:XX:XX:XX" maxlength="17"></label></div>
     ${button("lab-yaml", t("Stáhnout testovací YAML", "Download inspection YAML"))}
-    <p class="hint end">${t("Vedle YAML ulož místní složku components. V secrets.yaml připrav wifi_ssid, wifi_password, api_encryption_key a wlm_access. Po instalaci přidej uzel do HA a obnov seznam.", "Place the local components folder next to the YAML. Set wifi_ssid, wifi_password, api_encryption_key and wlm_access in secrets.yaml. Install it, add the node to HA and refresh devices.")}</p>
+    <p class="hint end">${t("V secrets.yaml připrav wifi_ssid, wifi_password, api_encryption_key a wlm_access. Po instalaci přidej uzel do HA a obnov seznam.", "Set wifi_ssid, wifi_password, api_encryption_key and wlm_access in secrets.yaml. Install it, add the node to HA and refresh devices.")}</p>
     <label>wlm_access<input type="password" id="lab-access" maxlength="64" autocomplete="off"></label>
     <p class="end"><label><input id="lab-confirm" type="checkbox">${t("Ověřil jsem adresu a souhlasím s uložením párování Bluetooth. Na váze se může ukázat Setup failed.", "I checked the address and consent to storing a Bluetooth bond. The scale may show Setup failed.")}</label></p>
     <div class="actions end">${button("lab-start", t("Spustit kontrolu", "Start check"))}${button("lab-status", t("Zjistit výsledek", "Check result"))}${button("lab-stop", t("Zrušit kontrolu", "Cancel check"))}</div>
@@ -553,7 +698,7 @@ class WithingsManager extends HTMLElement {
       get(id).disabled = true;
     let active = false;
     try {
-      const state = await this._hass.callWS(request);
+      const state = await this.callWS(request);
       if (!form.isConnected) return;
       if (action === "yaml") return this.download(state, request.node, true);
       const messages = {
@@ -630,6 +775,7 @@ class WithingsManager extends HTMLElement {
     const t = this.t.bind(this);
     const nodes = info.nodes.filter((n) => n !== info.linked);
     return `<section>
+    ${this.data.second_scale ? `<p class="hint">${t("Vyměníš proxy pro obě váhy. Nech původní proxy zapnutou až do ověření obou front. Nová proxy musí přebírat adresy z HA. Klíče a párování nastav pro každou váhu zvlášť.", "This moves both scales. Keep the old proxy online until both queues have been checked. Use addresses from HA on the new proxy. Set up keys and pairing for each scale separately.")}</p>` : ""}
     <p class="hint">${t("Stáhni zálohu připojení a historii. Nech původní proxy předat čekající měření. Novou proxy přidej do ESPHome pod jiným názvem. K váze ji spáruješ zvlášť.", "Back up the connection and history. Let the original proxy deliver pending readings. Add the new proxy to ESPHome under a different name. Pair it to the scale separately.")}</p>
     ${info.local_only ? this.firstForm(info) : this.firmwareForm(info)}
     ${
@@ -654,10 +800,11 @@ class WithingsManager extends HTMLElement {
     this.shadowRoot.getElementById("switch-preview").innerHTML =
       `<h3>${esc(this.discovery.linked)} → ${esc(summary.node)}</h3>
       <p>${esc(summary.address)} · ${esc(summary.identity || "")} · ${esc(summary.firmware)}</p>
+      ${summary.second ? `<p>${t("Váha 2", "Scale 2")} · ${esc(summary.second.identity)} · ${summary.second.profiles} · ${rights[summary.second.writes]}</p>` : ""}
       <p>${t("Počet profilů", "Profiles")} · ${summary.profiles} · ${rights[summary.writes]} · ${summary.pair ? t("Párování povoleno", "Pairing enabled") : t("Párování vypnuto", "Pairing disabled")}</p>
       ${this.discovery.legacy_sensors ? `<p class="hint">${t("Pro starší senzory vzniknou nové entity v HA. Ruční vazby v kartách a automatizacích bude potřeba upravit.", "HA will create new entities for legacy sensors. Update manual references in cards and automations.")}</p>` : ""}
       <p class="hint">${t("Původní připojení se uloží do soukromé zálohy HA. Nepřenesená měření zůstanou na původní proxy.", "HA will save the old connection privately. Unsent readings stay on the original proxy.")}</p>
-      <label><input type="checkbox" id="disconnected">${t("Ověřil jsem váhu i oprávnění a původní proxy je odpojená.", "I verified the scale and permissions and disconnected the old proxy.")}</label>
+      <label><input type="checkbox" id="disconnected">${summary.second ? t("Ověřil jsem obě váhy i oprávnění a odpojil původní proxy.", "I verified both scales and permissions and disconnected the old proxy.") : t("Ověřil jsem váhu i oprávnění a původní proxy je odpojená.", "I verified the scale and permissions and disconnected the old proxy.")}</label>
       <div class="end">${button("setup-replace_proxy", t("Přepnout na novou proxy", "Switch to new proxy"), "", "primary")}</div>`;
   }
   connectionStatus(info) {
@@ -743,7 +890,7 @@ class WithingsManager extends HTMLElement {
     if (action === "confirm" && !check.checked) return check.focus();
     this.busy = true;
     try {
-      const result = await this._hass.callWS({
+      const result = await this.callWS({
         type: "withings_local_manager/setup",
         action: "learn_" + action,
         revision: this.data.revision,
@@ -755,7 +902,7 @@ class WithingsManager extends HTMLElement {
         ? { ...result, target, token: result.token || l.token }
         : result;
       if (result.state === "saved")
-        this.discovery = await this._hass.callWS({
+        this.discovery = await this.callWS({
           type: "withings_local_manager/setup",
           action: "scan",
         });
@@ -772,6 +919,31 @@ class WithingsManager extends HTMLElement {
       this.busy = false;
     }
   }
+  radioNode() {
+    return this.discovery.linked || this.shadowRoot.querySelector("#start-proxy,#setup-node")?.value;
+  }
+  resetRadio() {
+    const root = this.shadowRoot;
+    this.stopSearch();
+    for (const check of root.querySelectorAll("#setup-confirm,#start-confirm"))
+      check.checked = false;
+    if (this.selectedScale?.node) {
+      this.selectedScale = null;
+      for (const field of root.querySelectorAll("#start-address,#start-identity,#ble-address,#scale-identity"))
+        field.value = "";
+    }
+    if (this.discovery?.nearby?.some(d => d.node)) {
+      this.discovery.nearby = [];
+      root.getElementById("nearby")?.replaceChildren();
+    }
+  }
+  stopSearch() {
+    clearTimeout(this.findTimer);
+    this.scanRun++;
+    for (const b of this.shadowRoot.querySelectorAll('[data-cmd="discover"],[data-cmd="radio-scan"]'))
+      b.disabled = false;
+    this.shadowRoot.getElementById("scan-status")?.replaceChildren();
+  }
   candidateAge(d) {
     if (d.age == null) return null;
     return (
@@ -783,6 +955,8 @@ class WithingsManager extends HTMLElement {
   }
   nearbyList(info) {
     const t = this.t.bind(this);
+    if (!info.nearby && (info.nodes?.length || info.linked))
+        return `<p>${t("Bluetooth v HA není dostupné. Vyhledání přes proxy funguje samostatně.", "HA Bluetooth is unavailable. Direct discovery via the proxy works independently.")}</p>`;
     if (!info.nearby)
       return `<p>${t("Bluetooth v HA není dostupné. Adresy můžeš zadat ručně.", "HA Bluetooth is unavailable. You can enter addresses manually.")}</p>`;
     if (!info.nearby.length)
@@ -824,17 +998,105 @@ class WithingsManager extends HTMLElement {
                 : linked
                   ? t("Adresa propojené váhy", "Linked scale address")
                   : "";
-        return `<div class="row candidate"><div><strong>Body Smart · WBS13</strong> <small>${esc(d.rssi)} dBm${age == null ? "" : " · " + esc(age) + " s"}</small>
+        return `<div class="row candidate"><div><strong>Withings · ${esc(d.identity?.slice(-5) || "BLE")}</strong> <small>${esc(d.rssi)} dBm${age == null ? "" : " · " + esc(age) + " s"}</small>
+        <details><summary>${t("Technické údaje", "Technical details")}</summary>
         <p>BLE <code>${esc(d.address)}</code></p><p>ID <code>${esc(d.identity || "—")}</code></p>
+        </details>
         ${note ? `<small>${note}</small>` : ""}</div>
-        ${info.linked || note ? "" : button("use-scale", selected ? t("Vybráno", "Selected") : t("Použít obě adresy", "Use both addresses"), d.address, selected ? "" : "primary")}</div>`;
+        ${info.can_add_second && !info.pending && d.node && !note && age < 65 && this.selectScale
+          ? button("add-second", t("Přidat druhou váhu", "Add second scale"), d.address, "primary")
+          : info.linked || note ? "" : button("use-scale", selected ? t("Vybráno", "Selected") : t("Použít tuto váhu", "Use this scale"), d.address, selected ? "" : "primary")}</div>`;
       })
       .join("");
+  }
+  async addSecond(address) {
+    const info = this.discovery;
+    const d = info?.nearby?.find(item => item.address === address);
+    if (!info?.can_add_second || !d?.identity || d.conflict || !d.node ||
+        d.node !== info.linked || this.scale || !this.selectScale) return;
+    if (this.candidateAge(d) >= 65) return this.error("stale");
+    this.stopSearch();
+    const t = this.t.bind(this);
+    const dialog = document.createElement("dialog");
+    dialog.className = "key-dialog";
+    dialog.setAttribute("aria-labelledby", "second-title");
+    dialog.innerHTML = `<h2 id="second-title">${t("Přidat druhou váhu?", "Add second scale?")}</h2>
+      <div class="target"><small>${esc(d.node)}</small><b>Withings · ${esc(d.identity)}</b></div>
+      <p>${t("Druhá váha bude mít vlastní klíč, místní profily a historii. Propojení znovu načte správce. Nastavení první váhy zůstane beze změny.",
+        "The second scale will have its own key, local profiles and history. Linking reloads Manager and keeps the first scale’s settings.")}</p>
+      <div class="actions"><button type="button" class="cancel" autofocus>${t("Zrušit", "Cancel")}</button>
+      <button type="button" class="primary">${t("Přidat váhu", "Add scale")}</button></div>`;
+    this.shadowRoot.append(dialog);
+    const accepted = await new Promise(resolve => {
+      dialog.onclose = () => { dialog.remove(); resolve(dialog.returnValue === "add"); };
+      dialog.querySelector(".cancel").onclick = () => dialog.close();
+      dialog.querySelector(".primary").onclick = () => dialog.close("add");
+      dialog.showModal();
+    });
+    if (!accepted || !this.isConnected || this.busy) return;
+    this.busy = true;
+    try {
+      const identity = await this.callWS({
+        type: "withings_local_manager/setup", action: "add_second", confirmed: true,
+        node: d.node, address: d.address, identity: d.identity, revision: this.data.revision,
+      });
+      if (identity === d.identity && this.isConnected) this.selectScale(identity, true);
+    } catch (e) {
+      this.error(e.code);
+    } finally {
+      this.busy = false;
+    }
+  }
+  secondSettings(info) {
+    const t = this.t.bind(this);
+    if (info.pending) return `<p class="hint">${t("Počkej na dokončení zápisu.", "Wait for the write to finish.")}</p>`;
+    const manage = info.local_only ? this.fold("manage-settings", t("Správa profilů a obrazovek", "Manage profiles and screens"), `
+      <p class="hint">${t("Načti úplnou zálohu připojení této váhy. Starší záloha bez adres vyžaduje přiřazení všech osob se stejnými iniciálami. Bez zálohy použij převzetí správy v Profilech, pokud ho proxy umožňuje.", "Load the full connection backup for this scale. Older backups without addresses require all users to be assigned with matching initials. Without a backup, use takeover in Profiles if the proxy supports it.")}</p>
+      <input hidden type="file" id="roster-file" accept=".json">
+      ${button("setup-import", t("Vybrat zálohu", "Choose backup"))}
+      ${this.roster ? button("confirm-manage", t("Zkontrolovat profily", "Review profiles"), "", "primary") : ""}`) : "";
+    return manage + this.fold("unlink-settings", t("Odebrat druhou váhu", "Unlink second scale"), `
+      <p class="hint">${t("Odebrání zastaví přenosy druhé váhy. První váha zůstane připojená.", "Unlinking stops transfers for the second scale. The first stays connected.")}</p>
+      ${button("confirm-unlink", t("Odebrat druhou váhu", "Unlink second scale"))}`);
+  }
+  async confirmSecond(manage) {
+    const info = this.discovery, t = this.t.bind(this);
+    if (this.busy || !this.scale || this.scale !== info?.identity || info.pending) return;
+    const doc = manage ? this.roster : null;
+    if (manage && (!doc || doc.format === LOCAL_MAP)) return this.error("roster");
+    const title = manage ? t("Povolit správu druhé váhy?", "Enable management of scale 2?") : t("Odebrat druhou váhu?", "Unlink second scale?");
+    const dialog = document.createElement("dialog");
+    dialog.className = "key-dialog";
+    dialog.setAttribute("aria-labelledby", "second-change");
+    dialog.innerHTML = `<h2 id="second-change">${title}</h2>
+      <div class="target"><small>${esc(info.linked)}</small><b>${esc(info.model?.name || "Withings")} · ${esc(info.identity)}</b></div>
+      ${manage ? `<p>${doc.base.profiles.map(p => esc(p.initials)).join(" · ")}</p>
+        <p>${t("Potvrď, že záloha obsahuje všechny aktuální profily této váhy. Nahradí návrh v HA a původní návrh se zálohuje. Do váhy se teď nic neodešle. Při další změně se může přepsat celý seznam.", "Confirm this backup contains all current profiles of this scale. It replaces the draft in HA after a backup. Nothing is sent now. Later edits can replace the whole list.")}</p>` :
+        `<p>${t("Historie, profily a zálohy zůstanou v HA pro opětovné připojení. Klíč a párování na ESP32 zůstanou uložené. Váha se neresetuje.", "History, profiles and backups stay in HA for relinking. The key and pairing stay on the ESP32. The scale will not be reset.")}</p>`}
+      <div class="actions"><button type="button" class="cancel" autofocus>${t("Zrušit", "Cancel")}</button>
+      <button type="button" class="primary">${manage ? t("Potvrdit úplnou zálohu", "Confirm full backup") : t("Odebrat váhu", "Unlink scale")}</button></div>`;
+    this.shadowRoot.append(dialog);
+    const accepted = await new Promise(resolve => {
+      dialog.onclose = () => { dialog.remove(); resolve(dialog.returnValue === "ok"); };
+      dialog.querySelector(".cancel").onclick = () => dialog.close();
+      dialog.querySelector(".primary").onclick = () => dialog.close("ok");
+      dialog.showModal();
+    });
+    if (!accepted || !this.isConnected || this.busy) return;
+    this.busy = true;
+    try {
+      await this.callWS({type:"withings_local_manager/setup", action:manage ? "manage_second" : "unlink_second",
+        address:info.address, identity:info.identity, confirmed:true, revision:this.data.revision,
+        ...(manage ? {document:doc} : {})});
+      this.selectScale(manage ? this.scale : null, true);
+    } catch (e) { this.error(e.code); }
+    finally { this.busy = false; }
   }
   chooseScale(address) {
     const info = this.discovery;
     const d = info?.nearby?.find((item) => item.address === address);
     if (!d?.identity || d.conflict || info.linked || d.age == null) return;
+    if (d.node && d.node !== this.radioNode()) return;
     if (this.candidateAge(d) > 120) {
       this.shadowRoot.getElementById("nearby").innerHTML =
         this.nearbyList(info);
@@ -851,7 +1113,8 @@ class WithingsManager extends HTMLElement {
       this.roster?.format === LOCAL_MAP
         ? this.roster.identity || ""
         : d.identity;
-    this.selectedScale = { address: d.address, identity };
+    this.stopSearch();
+    this.selectedScale = { address: d.address, identity, node: d.node };
     for (const [a, i] of [
       ["start-address", "start-identity"],
       ["ble-address", "scale-identity"],
@@ -868,46 +1131,64 @@ class WithingsManager extends HTMLElement {
     this.shadowRoot.getElementById("nearby").innerHTML = this.nearbyList(info);
     this.shadowRoot.getElementById("error").hidden = true;
   }
-  async findScales() {
+  async findScales(radio = false) {
     const box = this.shadowRoot.getElementById("nearby");
-    const btn = this.shadowRoot.querySelector('[data-cmd="discover"]');
+    const btn = this.shadowRoot.querySelector(radio ? '[data-cmd="radio-scan"]' : '[data-cmd="discover"]');
     if (!box || !btn || btn.disabled) return;
+    const node = radio && this.radioNode();
+    const access = this.shadowRoot.querySelector("#start-access,#setup-access");
+    if (radio && !node) return this.shadowRoot.querySelector("#start-proxy,#setup-node")?.focus();
+    if (radio && !this.discovery.linked && !/^[a-f0-9]{64}$/.test(access?.value || ""))
+      return this.error("proxy");
+    this.resetRadio();
+    const run = this.scanRun;
+    const active = () => box.isConnected && this.scanRun === run && (!radio || node === this.radioNode());
+    const status = this.shadowRoot.getElementById("scan-status");
+    const source = radio ? node : "HA";
+    this.shadowRoot.getElementById("error").hidden = true;
+    box.replaceChildren();
     const until = Date.now() + 60000;
     btn.disabled = true;
-    btn.textContent = this.t("Hledám…", "Listening…");
-    const tick = async () => {
-      if (!box.isConnected) return;
+    status.textContent = source + " · " + this.t("Hledám… Teď se zvaž.", "Listening… Weigh yourself now.");
+    const tick = async (start = false) => {
+      if (!active()) return;
       try {
-        const items = await this._hass.callWS({
+        const items = await this.callWS({
           type: "withings_local_manager/setup",
-          action: "discover",
+          action: radio ? "discover_proxy" : "discover",
+          ...(radio ? { node, start } : {}),
+          ...(radio && !this.discovery.linked ? { access: access.value } : {}),
         });
-        if (!box.isConnected) return;
+        if (!active()) return;
         this.discovery.nearby = items;
         this.nearbyAt = performance.now();
-        box.innerHTML = this.nearbyList(this.discovery);
+        box.innerHTML = radio && !items.length ? "" : this.nearbyList(this.discovery);
         if (
           items &&
           Date.now() < until &&
-          !items.some(
+          (radio || !items.some(
             (d) =>
               d.identity &&
               !d.conflict &&
               d.age != null &&
               d.age <= 10 &&
               (!this.discovery.linked || this.discovery.address === d.address),
-          )
+          ))
         ) {
           this.findTimer = setTimeout(tick, 4000);
           return;
         }
+        status.textContent = source + " · " + (items?.length
+          ? this.t("Hledání dokončeno", "Scan complete")
+          : this.t("Bez výsledků. Zkus vážení blíž k přijímači.", "No results. Try weighing closer to the receiver."));
       } catch (e) {
-        if (box.isConnected) this.error(e.code);
+        if (!active()) return;
+        status.textContent = "";
+        this.error(e.code);
       }
       btn.disabled = false;
-      btn.textContent = this.t("Hledat váhu", "Find scale");
     };
-    await tick();
+    await tick(true);
   }
   wizard(info) {
     const t = this.t.bind(this),
@@ -990,17 +1271,17 @@ class WithingsManager extends HTMLElement {
           "Refresh devices after the next connection to see the scale firmware.",
         ),
       );
-    else if (scale.firmware !== 1311)
+    else if (scale.firmware !== (info.model || DEFAULT_MODEL).tested_firmware)
       notes.push(
         t(
-          "Testováno s firmwarem váhy 1311. Tato verze zatím nebyla ověřena.",
-          "Tested with scale firmware 1311. This version has not been verified.",
+          `Testováno s firmwarem váhy ${esc((info.model || DEFAULT_MODEL).tested_firmware)}. Tato verze zatím nebyla ověřena.`,
+          `Tested with scale firmware ${esc((info.model || DEFAULT_MODEL).tested_firmware)}. This version has not been verified.`,
         ),
       );
     const data = [
       [
         t("Model v konfiguraci", "Configured scale model"),
-        info.compatibility === "compatible" ? "Body Smart · WBS13" : unknown,
+        info.compatibility === "compatible" ? [(info.model || DEFAULT_MODEL).name, (info.model || DEFAULT_MODEL).code].join(" · ") : unknown,
       ],
       [t("Firmware váhy", "Scale firmware"), scale?.firmware || unknown],
       [
@@ -1022,8 +1303,8 @@ class WithingsManager extends HTMLElement {
   checkView(info) {
     const t = this.t.bind(this),
       check = this.readingCheck;
-    if (!info.mapped?.length && info.local_only)
-      return `<p>${t("Nejprve přiřaď profil níže.", "First map a profile below.")}</p>`;
+    if (!info.readers && !info.mapped?.length && info.local_only)
+      return `<p>${t("Nejprve přiřaď první vážení k profilu.", "Assign a first reading to a profile first.")}</p>`;
     const state = check?.state;
     const active = ["waiting", "guest", "starting"].includes(state);
     const messages = {
@@ -1097,7 +1378,7 @@ class WithingsManager extends HTMLElement {
     }
     const token = this.readingCheck?.token;
     try {
-      const reply = await this._hass.callWS({
+      const reply = await this.callWS({
         type: "withings_local_manager/setup",
         action: "verify_" + action,
         ...(token ? { token } : {}),
@@ -1114,6 +1395,49 @@ class WithingsManager extends HTMLElement {
     }
     draw();
   }
+  guide(step, hint, action = "") {
+    const t = this.t.bind(this);
+    const titles = [t("Připoj ESP32", "Connect ESP32"), t("Vyhledej váhu", "Find your scale"),
+      t("Zadej asociační klíč", "Enter the association key"), t("Ověř párování Bluetooth", "Check Bluetooth pairing"),
+      t("Postupně se zvažte", "Weigh in one at a time")];
+    return `<section class="guide"><small>${t("První nastavení", "First setup")} · ${step} / 5</small>
+      <div class="steps" aria-hidden="true">${titles.map((_, i) => `<span class="${i < step ? "done" : ""}"></span>`).join("")}</div>
+      <h2>${titles[step - 1]}</h2><p class="hint">${hint}</p>${action}</section>`;
+  }
+  get firstReader() {
+    const d = this.data.detection;
+    return d?.local_only && !d.mapped && !d.linked.length && !d.pending.length;
+  }
+  get readyToWeigh() {
+    const dev = this.device;
+    return ["stored", "firmware"].includes(dev?.key_source) &&
+      dev.scale?.installation !== "factory" && (dev.pair === "paired" ||
+        (dev.pair === "idle" && dev.scale?.bond === "saved"));
+  }
+  weighStep(onDevice) {
+    const t = this.t.bind(this), d = this.data.detection;
+    if (d.checked && !d.enabled)
+      return this.guide(5, t("Proxy nepodporuje automatickou detekci. Přiřaď uživatele ručně v nastavení připojení.", "This proxy lacks automatic detection. Use manual assignment in connection settings."),
+        button("setup", t("Ruční přiřazení", "Manual assignment")));
+    const hint = !d.routed || !d.enabled
+      ? t("Čekám na potvrzení detekce z proxy. Před vážením otevři Profily a počkej na výzvu.", "Waiting for the proxy to confirm detection. Open Profiles and wait for the prompt before weighing.")
+      : t("Zvaž se u proxy a zkontroluj své iniciály na váze. V Profilech potvrď, kdo se vážil. Pak pokračujte další osobou. Host se nenabídne.", "Weigh near the proxy and check your initials on the scale. Confirm the person in Profiles, then repeat for each member. Guests are skipped.");
+    return this.guide(5, hint, onDevice ? button("guide-profiles", t("Otevřít profily", "Open profiles"), "", "primary")
+      : button("guide-profiles", t("Zkontrolovat měření", "Check for readings")));
+  }
+  deviceGuide(dev) {
+    const t = this.t.bind(this);
+    if (dev.scale?.installation === "factory")
+      return `<section>${t("Váha je v továrním stavu. Nejdřív ji aktivuj u výrobce.", "Factory state detected. Activate the scale with the manufacturer first.")}</section>`;
+    if (!["stored", "firmware"].includes(dev.key_source))
+      return this.guide(3, t("Použij stávající klíč aktivované váhy. Uloží se do ESP32.", "Use the existing key of an activated scale. It will be stored on ESP32."));
+    if (this.readyToWeigh) return this.weighStep(true);
+    return this.guide(4, !dev.can_pair
+      ? t("Povol párování ve firmwaru proxy a znovu ověř spojení.", "Enable pairing in the proxy firmware and check the connection again.")
+      : dev.scale?.bond === "missing" || dev.pair !== "idle"
+        ? t("Na váze otevři režim párování, v HA zvol Spárovat váhu a zadej PIN z displeje. Váhu neresetuj.", "Open pairing mode on the scale, choose Pair scale in HA and enter the displayed PIN. Do not reset the scale.")
+        : t("Stav párování není známý. Ověř spojení. Pokud tato proxy ještě není spárovaná, otevři párování Bluetooth.", "Pairing status is unknown. Check the connection. Open Bluetooth pairing if this proxy is not paired yet."));
+  }
   setupPage() {
     const t = this.t.bind(this);
     let info = this.discovery;
@@ -1128,11 +1452,23 @@ class WithingsManager extends HTMLElement {
     const choices = info.nodes
       .map((node) => `<option value="${esc(node)}">${esc(node)}</option>`)
       .join("");
-    const search = `<section>${info.linked ? "" : `<div class="row"><h2>${t("Vyhledání váhy", "Scale discovery")}</h2>${scan}</div>`}
-    <p class="hint">${info.linked ? t("Vyhledávání porovná vysílání s aktuálním připojením. Nastavení proxy zůstane beze změny.", "Compare advertisements with the existing connection. The proxy configuration stays unchanged.") : t("Probuď Body Smart běžným vážením. HA hledá vysílání až minutu. Výběrem vyplníš obě adresy. Ověř je před propojením.", "Wake Body Smart with a normal weigh-in. HA listens for up to a minute. Select a scale to fill both addresses. Verify them before linking.")}</p>
-    ${button("discover", t("Hledat váhu", "Find scale"))}
+    const first = !this.roster || this.roster.format === LOCAL_MAP;
+    const radio = info.linked || choices;
+    const guided = !this.data.linked && !this.roster && !this.data.profiles.length;
+    const search = `<section>${info.linked || guided ? "" : `<div class="row"><h2>${t("Vyhledání váhy", "Scale discovery")}</h2>${scan}</div>`}
+    ${!info.linked && choices ? `<div class="grid">
+      <label>ESPHome<select id="${first ? "start-proxy" : "setup-node"}">${info.nodes.length === 1 ? "" : `<option value="">${t("Vyber proxy", "Choose proxy")}</option>`}${choices}</select></label>
+      <label>${t("Kód správce", "Manager access code")} · wlm_access<input type="password" id="${first ? "start-access" : "setup-access"}" maxlength="64" autocomplete="off"></label>
+    </div>` : ""}
+    <p class="hint">${info.linked ? t("Hledání nemění připojenou váhu.", "Scanning leaves the linked scale unchanged.") : radio
+      ? t("Zadej kód správce, spusť hledání a zvaž se do minuty. Vyber svou váhu. Obě adresy se doplní automaticky.", "Enter the manager access code, start searching and weigh yourself within a minute. Select your scale to fill both addresses.")
+      : t("Připoj ESP32 s komponentou Withings a obnov seznam, nebo zkus vyhledání přes Bluetooth v HA.", "Connect an ESP32 with the Withings component and refresh, or try HA Bluetooth.")}</p>
+    <div class="row">${radio ? button("radio-scan", t("Hledat přes proxy", "Find via proxy"), "", "primary") : ""}
+    ${button("discover", t("Hledat přes Bluetooth v HA", "Find via HA Bluetooth"))}</div>
+    <p class="hint" id="scan-status" role="status"></p>
     <div id="nearby" aria-live="polite">${this.nearbyList(info)}</div>
-    <p class="end">${t("Šifrované proxy", "Encrypted proxies")} · ${esc(info.nodes.join(", ") || "—")}</p></section>`;
+    ${info.linked ? "" : this.addressFields(this.selectedScale || info, first)}
+    ${guided && choices ? this.startConfirmation(true) : ""}</section>`;
     if (this.data.linked) {
       const local = info.local_only;
       const backup = local
@@ -1140,29 +1476,42 @@ class WithingsManager extends HTMLElement {
         : t("Záloha obsahuje profily, obrazovky a ID pro obnovu historie. Klíče ani měření neobsahuje. Soubor s osobními údaji není šifrovaný.", "The backup includes profiles, screens and IDs for restoring history. Keys and measurements are excluded. This file contains unencrypted personal data.");
       const download = local
         ? (info.mapped.length ? button("setup-export", t("Stáhnout zálohu přiřazení", "Download mapping backup")) : "")
-        : info.pending ? t("Počkej na potvrzení všech změn.", "Wait for all changes to be confirmed.") : button("setup-export", t("Stáhnout zálohu připojení", "Download connection backup"));
+        : info.pending ? t("Počkej na potvrzení všech změn.", "Wait for all changes to be confirmed.") : button("setup-export", t("Stáhnout zálohu připojení", "Download connection backup")) +
+          (info.first_backup ? button("setup-export_first", t("První potvrzená záloha", "First confirmed backup")) : "");
       return heading + `<section>
         <div class="row"><h2>${local ? t("Místní profily", "Local profiles") : t("Propojeno", "Linked")} · ${esc(info.linked)}</h2>${scan}</div>
         ${this.versionNotice(info)}
         ${this.fold("backup-settings", local ? t("Záloha přiřazení", "Mapping backup") : t("Záloha připojení", "Connection backup"), `<p class="hint">${backup}</p>${download}`)}
       </section>` +
-        (local ? this.learnForm(info) : "") +
+        (local && this.data.detection?.enabled
+          ? `<section><p>${t("Nové uživatele najdeš po vážení v Profilech.", "Review new users in Profiles after weighing.")}</p>
+             ${button("guide-profiles", t("Otevřít profily", "Open profiles"))}
+             ${this.fold("manual-enrollment", t("Ruční přiřazení", "Manual assignment"), this.learnForm(info))}</section>`
+          : local ? this.learnForm(info) : "") +
         this.wizard(info) + this.connectionStatus(info) +
-        `<section class="tools">${this.fold("find-settings", t("Vyhledání váhy", "Scale discovery"), search)}
-        ${info.pending && !local ? "" : this.fold("replace-settings", t("Výměna proxy", "Replace proxy"), this.replacementForm(info))}</section>` +
-        (local || info.pending ? "" : this.inspectionForm());
+        `<section class="tools">${this.fold("find-settings", info.can_add_second && !info.pending
+            ? t("Vyhledat a přidat druhou váhu", "Find and add a second scale")
+            : t("Vyhledání váhy", "Scale discovery"), search)}
+        ${this.scale ? this.secondSettings(info) : (info.pending && !local) ? "" : this.fold("replace-settings", t("Výměna proxy", "Replace proxy"), this.replacementForm(info))}</section>` +
+        (this.scale || local || info.pending ? "" : this.inspectionForm());
     }
     if (this.selectedScale && this.roster?.format !== LOCAL_MAP)
       info = { ...info, ...this.selectedScale };
     const names = this.roster?.base.profiles
       .map((p) => esc(p.initials))
       .join(" · ");
-    return (
-      search +
+    const initial = guided && choices
+      ? this.guide(2, t("Vyber ESP32 s komponentou Withings Local. Po vyhledání potvrď správnou váhu.", "Choose an ESP32 with Withings Local. Confirm the correct scale after discovery."), scan) +
+        search +
+        this.fold("guide-yaml", t("Připravit jinou proxy", "Prepare another proxy"), this.firstForm(info, true))
+      : guided
+        ? this.guide(1, t("Zatím nevidím žádnou kompatibilní proxy. Připrav ESP32 níže, přidej ho do HA a obnov seznam.", "No compatible proxy found yet. Prepare your ESP32 below, add it to HA and refresh devices."), scan) +
+          this.firstForm(info, true) + this.fold("guide-search", t("Ruční výběr váhy", "Manual scale selection"), search)
+        : search +
       (!this.roster || this.roster.format === LOCAL_MAP
         ? this.firstForm(info)
-        : "") +
-      `<section><h2>${t("Obnova ze zálohy", "Restore from backup")}</h2>
+        : "");
+    const advanced = `<section><h2>${t("Obnova ze zálohy", "Restore from backup")}</h2>
       <p class="hint">${t("Použij ověřenou zálohu připojení nebo původní bootstrap JSON z této váhy. Běžná záloha návrhů neobsahuje ID zařízení. Stávající návrhy se zachovají.", "Use a trusted connection backup or original bootstrap JSON from this scale. Ordinary draft backups lack device IDs. Existing drafts will be preserved.")}</p>
       <input hidden type="file" id="roster-file" accept=".json">
       ${button("setup-import", t("Načíst soubor", "Choose file"))} ${names ? `<span class="chip">${names}</span>` : ""}</section>
@@ -1172,8 +1521,7 @@ class WithingsManager extends HTMLElement {
       ${this.firmwareForm(info)}
       ${
         choices
-          ? `<div class="grid"><label>ESPHome<select id="setup-node"><option value="">${t("Vyber proxy", "Choose proxy")}</option>${choices}</select></label>
-      <label>wlm_access<input type="password" id="setup-access" maxlength="64" autocomplete="off"></label></div>
+          ? `
       <p class="hint">${t("Použij zabezpečené připojení k HA. Zadej přístupový kód správce z ESPHome, nikoli PIN váhy. Ověření a propojení do váhy nic nezapíšou.", "Use a secure HA connection. Enter the ESPHome manager access code. Keep the scale PIN separate. Linking does not write to the scale.")}</p>
       <label><input type="checkbox" id="setup-confirm">${t("Ověřil jsem, že proxy a záloha patří stejné váze.", "I verified the proxy and backup belong to the same scale.")}</label>
       <div class="end">${button("setup-connect", t("Ověřit a propojit", "Verify and link"), "", "primary")}</div>`
@@ -1181,8 +1529,8 @@ class WithingsManager extends HTMLElement {
       }</section>`
           : ""
       }` +
-      this.inspectionForm()
-    );
+      this.inspectionForm();
+    return initial + (guided ? this.fold("guide-advanced", t("Obnova a diagnostika", "Restore and diagnostics"), advanced) : advanced);
   }
   async readRoster(input) {
     const file = input.files[0];
@@ -1205,16 +1553,19 @@ class WithingsManager extends HTMLElement {
         !Array.isArray(doc.base.users)
       )
         throw Error();
+      if (this.scale && doc.format === LOCAL_MAP) throw Error();
       if (doc.format === LOCAL_MAP) this.selectedScale = null;
       this.roster = {
         format: doc.format || "withings-local-roster/1",
-        ...(doc.format === LOCAL_MAP
+        ...(doc.format === "withings-local-roster/1" && doc.takeover === true ? {takeover:true} : {}),
+        ...(doc.format === LOCAL_MAP || doc.identity || doc.address
           ? { address: doc.address, identity: doc.identity }
           : {}),
         base: doc.base,
         archive: doc.archive || {},
       };
       this.render();
+      if (this.scale) this.shadowRoot.getElementById("manage-settings").open = true;
     } catch {
       this.render();
       this.error("roster");
@@ -1225,11 +1576,16 @@ class WithingsManager extends HTMLElement {
   async setupRequest(action) {
     if (this.busy) return;
     const get = (id) => this.shadowRoot.getElementById(id);
+    if (action === "start" && !get("start-address").value.trim()) {
+      get("manual-addresses").open = true;
+      return this.error("wrong_scale");
+    }
     const request = {
       type: "withings_local_manager/setup",
       action,
       revision: this.data.revision,
     };
+    if (action === "scan" && this.data.linked && !this.scale) request.include_slots = true;
     if (action === "learn_yaml" || action === "start") {
       Object.assign(request, {
         node: get("start-node").value.trim(),
@@ -1238,6 +1594,15 @@ class WithingsManager extends HTMLElement {
         source: get("start-source").value,
         managed_key: get("start-managed").checked,
       });
+      if (action === "learn_yaml" && get("start-shared").checked)
+        request.shared_proxy = true;
+      if (action === "learn_yaml" && get("start-address-ha").checked)
+        request.address_from_ha = true;
+      if (action === "learn_yaml" && get("start-takeover").checked) {
+        if (!request.address_from_ha || !request.managed_key)
+          return this.error("takeover_yaml");
+        request.allow_takeover = true;
+      }
       if (action === "start") {
         const access = get("start-access");
         if (!get("start-confirm").checked) return get("start-confirm").focus();
@@ -1276,6 +1641,7 @@ class WithingsManager extends HTMLElement {
       const field = get("replacement-key");
       if (!get("replacement").value) return get("replacement").focus();
       if (!/^[a-f0-9]{64}$/.test(field.value)) return this.error("proxy");
+      if (this.data.second_scale) request.identity = this.data.second_scale;
       Object.assign(request, {
         node: get("replacement").value,
         access: field.value,
@@ -1298,23 +1664,36 @@ class WithingsManager extends HTMLElement {
         flash: get("flash").checked,
         source: get("component-source").value,
         managed_key: get("node-managed").checked,
+        ...(get("node-address-ha").checked ? { address_from_ha: true } : {}),
         address: get("ble-address").value.trim(),
         identity: get("scale-identity").value.trim(),
         pairing: get("enable-pair").checked,
         ...(this.data.linked ? {} : { document: this.roster }),
       });
+    if (request.action === "connect") {
+      if (this.selectedScale?.node && this.selectedScale.node !== request.node)
+        return this.error("wrong_scale");
+      this.stopSearch();
+    }
+    if (["yaml", "learn_yaml"].includes(request.action) &&
+        !request.address_from_ha && !request.address) {
+      get("manual-addresses").open = true;
+      return this.error("wrong_scale");
+    }
     this.busy = true;
     try {
-      const result = await this._hass.callWS(request);
+      const result = await this.callWS(request);
       if (action === "preview_proxy") return this.showReplacement(result);
+      if (action === "export_first") return this.download(result, "first-connection");
       if (action === "export") return this.download(result, "connection");
       if (action === "yaml" || action === "learn_yaml")
-        return this.download(result, request.node, true);
+        return this.download(result, request.shared_proxy ? "withings" : request.node, true);
       if (request.action === "connect" || action === "replace_proxy") {
         this.roster = null;
         this.selectedScale = null;
-        this.data = await this._hass.callWS({ type: API, action: "get" });
-        this.discovery = await this._hass.callWS({
+        this.data = await this.callWS({ type: API, action: "get" });
+        if (action === "start" && this.firstReader) return this.command("device");
+        this.discovery = await this.callWS({
           type: request.type,
           action: "scan",
         });
@@ -1349,7 +1728,7 @@ class WithingsManager extends HTMLElement {
     this.busy = true;
     try {
       const { revision, source, offset } = this.book || {};
-      const result = await this._hass.callWS({
+      const result = await this.callWS({
         type: "withings_local_manager/records",
         action,
         revision,
@@ -1386,6 +1765,19 @@ class WithingsManager extends HTMLElement {
       this.error("invalid");
     }
   }
+  pulseBadge(pulse) {
+    if (!pulse) return "";
+    const t = this.t.bind(this);
+    const badge = {
+      received: ["green", t("Tep", "Heart rate") + " · " + pulse.bpm + " bpm"],
+      missing: ["gray", t("Bez údaje o tepu", "No heart rate recorded")],
+    }[pulse.state];
+    const setting = pulse.setting === "off"
+      ? t("Tep je teď v profilu vypnutý", "Heart rate currently off in profile")
+      : pulse.setting === "unknown" ? t("Nastavení neověřeno", "Settings unverified")
+      : pulse.setting === "on" ? t("Tep je teď v profilu zapnutý", "Heart rate currently on in profile") : "";
+    return badge ? `<span class="sync ${badge[0]}">${esc(badge[1])}</span>${setting ? ` <small>${setting}</small>` : ""}` : "";
+  }
   recordsPage() {
     const t = this.t.bind(this),
       b = this.book;
@@ -1410,6 +1802,7 @@ class WithingsManager extends HTMLElement {
           const targets = { ...b.active };
           delete targets[b.source];
           return `<div class="screen record"><div class="row"><div><strong>${this.weight(r.kg)} kg</strong> · ${esc(new Date(r.at * 1000).toLocaleString(this.locale))}
+        ${this.pulseBadge(r.pulse)}
         ${r.excluded ? `<small>${t("Vynecháno", "Excluded")}</small>` : ""}</div>
         ${
           r.to
@@ -1455,42 +1848,295 @@ class WithingsManager extends HTMLElement {
     clearTimeout(this.syncTimer);
     if (!this.isConnected || this.tab !== "profiles" || this.editor) return;
     const sync = this.data?.sync;
-    if (!sync || !(["offline", "unverified", "profiles_queued", "queued", "sending", "retry", "handoff", "profiles_received", "screens_retry"].includes(sync.status))) return;
+    const watch = ["offline", "unverified", "profiles_queued", "queued", "sending", "retry", "handoff", "profiles_received", "screens_retry"].includes(sync?.status);
+    if (!watch && !this.data?.detection) return;
     this.syncTimer = setTimeout(async () => {
       const current = this.data;
-      if (this.busy) return this.watchProfiles();
+      if (this.busy || this.shadowRoot.querySelector("dialog[open]")) return this.watchProfiles();
       try {
-        const updated = await this._hass.callWS({type: API, action: "get", watch: true, include_scale_backup: true});
+        const updated = await this.callWS({type: API, action: "get", watch, include_scale_backup: true});
         if (this.isConnected && this.tab === "profiles" && !this.editor &&
-            !this.busy && this.data === current) {
+            !this.busy && this.data === current && !this.shadowRoot.querySelector("dialog[open]")) {
+          if (!watch && (current.revision !== updated.revision ||
+              JSON.stringify(current.detection) !== JSON.stringify(updated.detection))) return this.load("get");
+          if (!watch) updated.sync = current.sync;
           this.data = updated;
           if (current.revision !== updated.revision ||
+              JSON.stringify(current.detection) !== JSON.stringify(updated.detection) ||
               JSON.stringify(current.sync) !== JSON.stringify(updated.sync)) this.render();
         }
       } catch {
         // Keep the last known state while HA reconnects.
       }
       this.watchProfiles();
-    }, sync.pending ? 3000 : 10000);
+    }, sync?.pending ? 3000 : 10000);
+  }
+  async peopleRequest(action, extra = {}) {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      // People span both scales and never use the per-scale routing prefix.
+      const result = await this._hass.callWS({
+        type:"withings_local_manager/people", action, ...extra,
+      });
+      if (!this.isConnected || this.tab !== "people") return;
+      if (action === "readings") this.readings = result;
+      else {
+        this.directory = result;
+        this.readings = null;
+        if (action === "draft") this.data = await this.callWS({type:API, action:"get", watch:true, include_scale_backup:true});
+      }
+      this.render();
+    } catch (e) { this.error(e.code); }
+    finally { this.busy = false; }
+  }
+  peoplePage() {
+    const t = this.t.bind(this), d = this.directory;
+    if (!d) return `<section>${t("Načítám osoby…", "Loading people…")}</section>`;
+    const dob = p => p.birth_date ? new Date(p.birth_date+"T12:00:00").toLocaleDateString(this.locale) : t("Chybí datum narození", "Birth date missing");
+    const scale = i => t("Váha ", "Scale ") + i;
+    const heading = `<div class="row"><h2>${t("Společné profily", "Combined profiles")}</h2>${button("people",t("Obnovit", "Refresh"))}</div>`;
+    if (this.readings) {
+      const {rows,person,offset,total} = this.readings;
+      const name = d.people.find(p => p.id === person)?.name || "";
+      return `<section><div class="row"><h2>${esc(name)} · ${total}</h2>${button("people",t("Zpět k osobám","Back to people"))}</div>
+        <p class="hint">${t("Původní časy měření. Opravy prováděj u zdrojové váhy.", "Original measurement times. Make corrections on the source scale.")}</p>
+        ${rows.map(r => `<div class="row"><div><b>${this.weight(r.kg)} kg</b> · ${scale(r.origin)}
+        ${this.pulseBadge(r.pulse)}
+        ${r.excluded ? `<span class="chip">${r.moved ? t("Přeřazeno","Reassigned") : t("Vynecháno","Excluded")}</span>` : ""}</div>
+        <small>${esc(new Date(r.at*1000).toLocaleString(this.locale))}</small></div>`).join("") || t("Zatím žádná měření.", "No measurements yet.")}
+        <div class="actions">${offset ? button("person-page",t("Novější","Newer"),offset-25) : ""}
+        ${offset+rows.length < total ? button("person-page",t("Starší","Older"),offset+25) : ""}</div></section>`;
+    }
+    const status = {
+      local:t("Jen čtení","Read only"), pending:t("Čeká na potvrzení váhy","Awaiting scale confirmation"),
+      same:t("Údaje souhlasí","Details match"), prepared:t("Návrh připravený v HA","Draft ready in HA"),
+      conflict:t("Zkontroluj rozpracovaný návrh","Review existing draft"),
+    };
+    const people = d.people.map(p => `<section>
+      <div class="row"><h2>${esc(p.name)}</h2>${button("person-read",t("Společná historie","Combined history"),p.id,"primary")}</div>
+      <p class="hint">${dob(p)} · ${p.height_cm} cm · ${this.weight(p.weight_kg)} kg</p>
+      ${p.weight ? `<p class="hint">${esc(p.weight)}</p>` : ""}
+      ${p.members.map((m,i) => `<div class="row"><span>${scale(i+1)} · ${esc(m.initials)} · ${esc(m.name)}</span>
+        ${p.status[i] === "different" ? button("person-draft",t("Připravit návrh", "Prepare draft"), p.id+"."+ (i+1))
+          : `<span class="chip">${status[p.status[i]]}</span>`}</div>`).join("")}
+      ${p.status.includes("prepared") ? `<p class="hint">${t("Na příslušné váze otevři záložku Váha a zkontroluj změny před odesláním.", "Select the corresponding scale and open Scale to review changes before sending.")}</p>` : ""}
+      <div class="actions">${button("person-edit",t("Upravit osobu","Edit person"),p.id)}
+        ${button("person-unlink",t("Rozpojit","Unlink"),p.id,"danger")}</div></section>`).join("");
+    const suggestions = d.candidates.map((pair, i) => {
+      const [a,b] = pair.map((id,j) => d.choices[j].find(p => p.id === id));
+      return `<section><div class="row"><h2>${esc(a.name)} · ${dob(a)}</h2>${button("person-link",t("Porovnat","Compare"),i)}</div>
+        <div class="grid">${[a,b].map((p,n) => `<span>${scale(n+1)} · ${esc(p.initials)} · ${esc(p.name)}</span>`).join("")}</div></section>`;
+    }).join("");
+    const unmatched = d.choices.flatMap((list,i) => list.filter(p => !d.candidates.some(pair => pair[i] === p.id))
+      .map(p => `<p>${scale(i+1)} · ${esc(p.name)} · ${dob(p)}</p>`)).join("");
+    return heading + people + `<h2>${t("Možné shody","Possible matches")} · ${d.candidates.length}</h2>
+      <p class="hint">${t("Porovnáváme jen jméno a vyplněné datum narození u přiřazených profilů. Každé spojení potvrzuješ ručně.", "Only mapped profiles with matching names and birth dates are suggested. You confirm every link.")}</p>` +
+      suggestions + (unmatched ? `<section>${this.fold("unmatched",t("Bez shody","No match"),unmatched)}</section>` : "");
+  }
+  async personDialog(action, id) {
+    const d = this.directory, t = this.t.bind(this);
+    const [key, side] = id.split(".");
+    const pair = action === "link" ? d.candidates[Number(key)] : null;
+    const p = pair ? null : d.people.find(p => p.id === key);
+    const members = pair ? pair.map((pid,i) => d.choices[i].find(m => m.id === pid)) : p.members;
+    const title = {
+      link:t("Propojit profily?", "Link profiles?"), unlink:t("Rozpojit profily?", "Unlink profiles?"),
+      edit:t("Upravit společné údaje", "Edit shared details"), draft:t("Připravit návrh pro váhu ", "Prepare draft for scale ") + side,
+    }[action];
+    const dialog = document.createElement("dialog");
+    dialog.className = "key-dialog";
+    dialog.setAttribute("aria-labelledby","person-title");
+    let body;
+    if (action === "edit") {
+      body = `<label>${t("Jméno","Name")}<input name="name" required maxlength="40" value="${esc(p.name)}"></label>
+        <label>${t("Datum narození","Birth date")}<input name="birth_date" type="date" required value="${esc(p.birth_date)}"></label>
+        <label>${t("Pohlaví","Sex")}<select name="sex">${[["unspecified",t("Neuvedeno","Unspecified")],["male",t("Muž","Male")],["female",t("Žena","Female")]].map(([v,label])=>`<option value="${v}" ${p.sex===v?"selected":""}>${label}</option>`).join("")}</select></label>
+        <div class="grid"><label>${t("Výška (cm)","Height (cm)")}<input name="height_cm" type="number" step="0.1" required min="1" max="300" value="${p.height_cm}"></label>
+        <label>${t("Hmotnost (kg)","Weight (kg)")}<input name="weight_kg" type="number" step="0.01" required min="0.01" max="200" value="${p.weight_kg}"></label></div>
+        <p>${t("Uloží se pouze společný profil v HA. Návrh pro každou váhu připravíš zvlášť.", "This saves the shared HA profile only. Prepare each scale’s draft separately.")}</p>`;
+    } else {
+      body = members.map((m,i) => `<div class="target"><small>${t("Váha ","Scale ")}${i+1} · ${esc(m.initials)}</small><b>${esc(m.name)} · ${esc(m.birth_date)}</b>
+        <small>${m.height_cm} cm · ${this.weight(m.weight_kg)} kg</small></div>`).join("");
+      body += `<p>${action === "link" ? t("Potvrď, že jde o stejnou osobu. Společný profil převezme údaje z váhy 1. Kdo má přístup ke společným senzorům, uvidí měření z obou vah. Váhy se nezmění.", "Confirm this is the same person. Scale 1 supplies the initial details. Anyone with access to the combined sensors can see readings from both scales. Neither scale will change.")
+        : action === "unlink" ? t("Společné senzory přestanou aktualizovat hodnoty. Původní profily a záznamy obou vah zůstanou zachované.", "Combined sensors will stop updating. Both original profiles and their readings will remain intact.")
+        : t("Přepíšeš osobní údaje v návrhu této váhy. Iniciály a obrazovky zůstanou zachované. Přenos potvrdíš zvlášť v záložce Váha.", "Replace personal details in this scale’s draft. Initials and screens stay unchanged. Confirm the transfer separately on the Scale tab.")}</p>`;
+    }
+    dialog.innerHTML = `<h2 id="person-title">${title}</h2>${body}
+      <div class="actions"><button type="button" class="cancel" autofocus>${t("Zrušit","Cancel")}</button>
+      <button type="button" class="primary">${pair ? t("Propojit","Link") : action==="unlink" ? t("Rozpojit","Unlink") : t("Uložit v HA","Save in HA")}</button></div>`;
+    this.shadowRoot.append(dialog);
+    const params = {revision:d.revision, confirmed:true, ...(pair ? {profiles:pair} : {person:key})};
+    if (side) params.origin = Number(side);
+    dialog.querySelector(".cancel").onclick = () => dialog.close();
+    dialog.querySelector(".primary").onclick = () => {
+      if (action === "edit") {
+        params.fields = {};
+        for (const field of dialog.querySelectorAll("input,select")) {
+          if (!field.reportValidity()) return;
+          params.fields[field.name] = field.type === "number" ? field.valueAsNumber : field.value.trim();
+        }
+      }
+      dialog.close("ok");
+    };
+    dialog.onclose = () => {
+      dialog.remove();
+      if (dialog.returnValue === "ok" && this.isConnected) this.peopleRequest(action,params);
+    };
+    dialog.showModal();
+  }
+  household() {
+    const list = this.data.profiles;
+    return list.concat((this.data.detection?.readers || []).filter(p => !list.some(d => d.id === p.id)));
+  }
+  isReader(id) {
+    return !!this.data.detection?.readers?.some(p => p.id === id);
+  }
+  needsPlan(id) {
+    return this.isReader(id) && !this.data.profiles.some(p => p.id === id);
+  }
+  preparing(id) {
+    return this.data.detection?.local_only && this.data.sync?.takeover && !this.data.sync.pending &&
+      (this.isReader(id) || this.data.detection.assigned?.includes(id));
+  }
+  reviewReaders() {
+    const d = this.data.detection, sync = this.data.sync;
+    return d?.can_review && (sync?.writes === "profiles" || (sync?.takeover && d.routed)) && !sync.pending;
+  }
+  foundUsers() {
+    const t = this.t.bind(this), d = this.data.detection;
+    if (!d) return "";
+    const candidates = d.pending.map(sample => `<section>
+      <h2>${t("Nalezen nový uživatel váhy", "New scale user detected")}</h2>
+      <p><b>${this.weight(sample.kg)} kg</b> · ${esc(new Date(sample.at * 1000).toLocaleString(this.locale))}</p>
+      <p class="hint">${d.full ? t("Všech osm míst pro přiřazení je obsazeno.", "All eight assignments are in use.")
+        : t("Ověř, kdo se vážil. Přiřazení změní jen historii a senzory v HA.", "Check who weighed in. Assignment only affects history and sensors in HA.")}</p>
+      <div class="actions">
+        ${d.full ? "" : button("found-new", t("Vytvořit profil", "Create profile"), sample.token, "primary")}
+        ${!d.full && d.targets.length ? button("found-link", t("Přiřadit k existujícímu", "Link to existing profile"), sample.token) : ""}
+        ${button("found-ignore", t("Ignorovat", "Ignore"), sample.token)}
+      </div></section>`).join("");
+    const aliases = d.linked.filter(item => !item.local);
+    const aliasList = aliases.map(item => `<span class="chip">${esc(item.name)} · ${t("další ID váhy", "additional scale ID")}</span>`).join("");
+    let note = "";
+    if (d.linked.length && !d.routed)
+      note = t("Čekám na potvrzení přiřazení z proxy.", "Waiting for the proxy to confirm assignments.");
+    else if (aliases.length || d.ignored)
+      note = t("Některá ID jsou ignorovaná nebo sdílejí profil. Přenos celého seznamu je pozastaven.", "Some IDs are ignored or share a profile. Full roster transfers are paused.");
+    else if (d.local_only && (d.linked.length || d.mapped)) {
+      const total = (d.readers?.length || 0) + (d.assigned?.length || 0);
+      const ready = this.household().filter(p => this.preparing(p.id) && this.data.prepared?.includes(p.id)).length;
+      note = this.data.sync?.pending
+        ? t("Převzetí správy čeká na potvrzení váhou. Stav najdeš na záložce Váha.", "Waiting for acknowledgement from the scale. See the Scale tab for delivery status.")
+        : !this.data.sync?.takeover
+          ? t("Připojení je pouze pro čtení. Úpravy platí jen v HA. Pro správu bez zálohy je třeba proxy s povoleným převzetím.", "Read-only connection. Edits apply only in HA. Management without a backup requires a proxy with takeover enabled.")
+          : this.household().length !== total
+            ? t("Nejdřív přiřaď každý návrh k vážení. Do váhy se zatím nic neodesílá.", "Assign every draft to a weigh-in first. Nothing has been sent to the scale.")
+            : t("Převzetí správy bez zálohy · ", "Take over without a backup · ") + ready + " / " + total +
+              t(" připraveno. Každý se musí zvážit pod svým jménem. U všech osob zkontroluj údaje a obrazovky přes Upravit. Až do potvrzení se mění jen HA.", " ready. Everyone must weigh in under their own name. Use Edit to check each person's details and screens. Only HA changes until confirmation.");
+    }
+    else if (d.readers?.length && !this.data.sync?.pending)
+      note = this.data.sync?.writes !== "profiles"
+        ? t("Převzetí uživatelů vyžaduje připojenou proxy s povoleným zápisem profilů.", "Taking over users requires an online proxy with profile writes enabled.")
+        : this.reviewReaders()
+          ? t("Před prvním přenosem zkontroluj všechny osoby a jejich obrazovky.", "Review everyone and their screens before the first transfer.")
+          : t("Doplň všechny nalezené profily. Stávající profily zatím ponech beze změny.", "Complete all detected profiles. Leave existing profiles unchanged for now.");
+    return candidates + aliasList + (note ? `<p class="hint" role="status">${note}</p>` : "") +
+      (d.ignored ? d.rechecking
+        ? `<p class="hint">${t("Čekám na nové vážení dříve ignorovaných osob.", "Waiting for previously ignored users to weigh in again.")}</p>`
+        : button("recheck-users", t("Znovu nabízet ignorované po dalším vážení", "Suggest ignored users again after their next weigh-in")) : "") +
+      (this.reviewReaders() ? button("review-readers", t("Zkontrolovat přenos", "Review transfer"), "", "primary") : "");
+  }
+  foundDialog(cmd, token) {
+    const d = this.data.detection, t = this.t.bind(this);
+    const sample = d?.pending.find(p => p.token === token);
+    if (!sample) return;
+    const create = cmd === "found-new", ignore = cmd === "found-ignore";
+    const dialog = document.createElement("dialog");
+    dialog.className = "key-dialog enroll";
+    dialog.setAttribute("aria-labelledby", "found-title");
+    const title = create ? t("Nový místní profil", "New local profile") : ignore
+      ? t("Ignorovat uživatele?", "Ignore this user?") : t("Přiřadit k profilu", "Link to profile");
+    const fields = create ? `<label>${t("Jméno", "Name")}<input name="name" maxlength="40" required pattern=".*\\S.*"></label>
+      <div class="grid">
+        <label>${t("Datum narození", "Birth date")}<input type="date" name="birth_date" required max="${new Date().toISOString().slice(0,10)}"></label>
+        <label>${t("Pohlaví", "Sex")}<select name="sex" required>
+          <option value="">${t("Vyber", "Select")}</option>
+          <option value="female">${t("Žena", "Female")}</option>
+          <option value="male">${t("Muž", "Male")}</option>
+          <option value="unspecified">${t("Neuvedeno", "Unspecified")}</option>
+        </select></label>
+        <label>${t("Výška", "Height")} (cm)<input name="height_cm" type="number" step="0.1" min="0.1" max="300" required></label>
+        <label>${t("Orientační hmotnost", "Reference weight")} (kg)<input name="weight_kg" type="number" step="0.01" min="0.01" max="200" value="${formWeight(sample.kg)}" required></label>
+      </div>
+      <label class="metrics"><input type="checkbox" name="details">${t("Přijímat v HA i tep a složení těla. Obrazovky váhy se tím nezmění.", "Receive heart rate and body composition in HA. This leaves the scale screens unchanged.")}</label>`
+      : ignore ? "" : `<label>${t("Profil", "Profile")}<select required><option value="">${t("Vyber osobu", "Select a person")}</option>
+        ${d.targets.map(p => `<option value="${esc(p.id)}">${esc(p.name)} · ${esc(p.initials)}</option>`).join("")}</select></label>`;
+    dialog.innerHTML = `<h2 id="found-title">${title}</h2>
+      <div class="target"><b>${this.weight(sample.kg)} kg</b><small>${esc(new Date(sample.at * 1000).toLocaleString(this.locale))}</small></div>
+      ${fields}<p>${ignore ? t("Tato nabídka zmizí. Další vážení se stejným ID můžeš znovu povolit v Profilech.", "Hide this offer. You can resume suggestions for this ID in Profiles.")
+        : t("HA uloží původní vážení a další přiřadí automaticky. Váha se nezmění.", "HA saves the original reading and assigns future ones automatically. The scale stays unchanged.")}</p>
+      ${!create && !d.local_only ? `<p class="hint">${t("Ignorované ID nebo více ID u jednoho profilu zablokují zápis seznamu do váhy.", "Ignored IDs or several IDs sharing a profile block roster writes.")}</p>` : ""}
+      <div class="actions"><button type="button" class="cancel" autofocus>${t("Zrušit", "Cancel")}</button>
+      <button type="button" class="primary">${ignore ? t("Ignorovat", "Ignore") : t("Potvrdit přiřazení", "Confirm assignment")}</button></div>`;
+    dialog.querySelector(".cancel").onclick = () => dialog.close();
+    dialog.querySelector(".primary").onclick = () => {
+      const data = {};
+      for (const field of dialog.querySelectorAll("input,select")) {
+        if (!field.reportValidity()) return;
+        if (create) data[field.name] = field.type === "checkbox" ? field.checked
+          : field.type === "number" ? field.valueAsNumber : field.value.trim();
+      }
+      const params = {token, confirmed: true};
+      if (create) params.data = data;
+      else if (!ignore) params.target = dialog.querySelector("select").value;
+      dialog.close();
+      this.load(ignore ? "ignore_user" : "assign_user", params);
+    };
+    dialog.onclose = () => dialog.remove();
+    this.shadowRoot.append(dialog);
+    dialog.showModal();
   }
   profiles() {
     const t = this.t.bind(this),
-      list = this.data.profiles;
+      list = this.household();
+    if (!this.data.linked && !list.length)
+      return this.guide(1, t("Připrav si aktivovanou váhu a její asociační klíč. Připojíme proxy, najdeme váhu a ověříme párování. Profily doplníš po prvním vážení.", "Have an activated scale and its association key ready. Connect a proxy, find the scale and check pairing. Complete profiles after weighing."),
+        `<div class="actions">${button("guide-start", t("Začít nastavení", "Start setup"), "", "primary")}${button("add", t("Vytvořit návrh profilu", "Create profile draft"))}</div>`);
+    if (this.firstReader && !list.length) {
+      if (this.readyToWeigh) return this.weighStep(false);
+      return `<section><h2>${t("Dokonči připojení váhy", "Finish connecting your scale")}</h2>
+        <p class="hint">${t("Ověř klíč a párování. Potom se postupně zvažte.", "Check the key and pairing, then weigh in one at a time.")}</p>
+        ${button("guide-device", t("Pokračovat v nastavení", "Continue setup"), "", "primary")}</section>`;
+    }
+    if (!list.length && this.data.detection?.local_only) return this.foundUsers();
     return (
-      `<div role="status">${this.syncBadge(this.data.sync?.status)}</div>${this.data.sync?.draft ? `<p class="hint">${t("Některé změny jsou jen v HA. Projdi je v záložce Váha.", "Some changes are local. Review them on the Scale tab.")}</p>` : ""}<div class="row"><h2>${t("Členové domácnosti", "Household")}</h2>${list.length < 8 ? button("add", t("＋ Přidat profil", "+ Add profile"), "", "primary") : "8 / 8"}</div>` +
+      this.foundUsers() +
+      `<div role="status">${this.syncBadge(this.data.detection?.readers?.length && this.data.sync?.status === "ack" ? "" : this.data.sync?.status)}</div>${this.data.sync?.draft ? `<p class="hint">${t("Některé změny jsou jen v HA. Projdi je v záložce Váha.", "Some changes are local. Review them on the Scale tab.")}</p>` : ""}<div class="row"><h2>${t("Členové domácnosti", "Household")}</h2>${list.length < 8 ? button("add", t("＋ Přidat profil", "+ Add profile"), "", "primary") : "8 / 8"}</div>` +
       (list.length
-        ? list
-            .map(
-              (
-                p,
-              ) => `<section><div class="row"><h2>${esc(p.name)} <small> · ${esc(p.initials)}</small></h2>${button("edit", t("Upravit", "Edit"), p.id)}</div>
-      ${this.syncBadge(this.data.sync?.members?.[p.id])}
-      <p class="hint">${p.height_cm.toLocaleString(this.locale)} cm · ${t("Orientační hmotnost", "Reference weight")} ${this.weight(p.weight_kg)} kg</p>
-      ${p.screens.map((s) => `<span class="chip">${this.title(s)}</span>`).join("")}</section>`,
-            )
-            .join("")
+        ? list.map(p => this.profileCard(p)).join("")
+        : this.data.detection?.linked.length || this.data.detection?.pending.length ? ""
         : `<section class="empty"><h2>${t("Vytvoř první profil", "Create your first profile")}</h2><p class="hint">${t("Vyber iniciály a obrazovky. Pokud už máš zálohu správce, můžeš ji načíst.", "Choose initials and screens, or load a manager backup.")}</p>${button("backups", t("Otevřít zálohy", "Open backups"))}</section>`)
     );
+  }
+  profileCard(p) {
+    const t = this.t.bind(this), reader = this.isReader(p.id);
+    const status = this.data.sync?.members?.[p.id] || (reader ? "draft" : "");
+    const note = this.data.detection?.local_only
+      ? t("Místní profil pro příjem měření.", "Local profile for receiving readings.")
+      : t("Nalezený profil. Zkontroluj iniciály a nastav obrazovky váhy.", "Detected profile. Check the initials and set the scale screens.");
+    return `<section><div class="row"><h2>${esc(p.name)}${p.initials ? ` <small> · ${esc(p.initials)}</small>` : ""}</h2>${button("edit", t("Upravit","Edit"), p.id)}</div>
+      ${this.syncBadge(status)}
+      ${p.height_cm ? `<p class="hint">${p.height_cm.toLocaleString(this.locale)} cm · ${t("Orientační hmotnost", "Reference weight")} ${this.weight(p.weight_kg)} kg</p>` : ""}
+      ${this.preparing(p.id) && this.data.detection.unverified?.includes(p.id)
+        ? `<p class="hint">${t("Ověř přiřazení novým vážením pod tímto jménem.", "Verify this assignment by weighing again under this name.")}</p>`
+        : this.preparing(p.id) && !this.data.prepared?.includes(p.id)
+        ? `<p class="hint">${t("Ke kontrole · ověř iniciály a obrazovky", "To review · check initials and screens")}</p>`
+        : reader && this.data.detection.local_only && !this.preparing(p.id) ? `<p class="hint">${note}</p><span class="chip">${p.screens.length > 1
+        ? t("Hmotnost, tep a složení těla", "Weight, heart rate and body composition")
+        : t("Jen hmotnost", "Weight only")}</span>`
+        : this.needsPlan(p.id) ? `<div class="hint">${note}</div>`
+        : p.screens.map(s => `<span class="chip">${this.title(s)}</span>`).join("")}</section>`;
   }
   backupCard(backup) {
     const t = this.t.bind(this);
@@ -1511,22 +2157,165 @@ class WithingsManager extends HTMLElement {
         ${protectedCopy ? "" : button("delete_backup", t("Smazat", "Delete"), id, "danger")}
       </div></section>`;
   }
+  async readAndroid(input) {
+    const file = input.files[0];
+    input.value = "";
+    if (!file || this.busy) return;
+    const t = this.t.bind(this), start = this.data, scale = this.scale;
+    const label = this.shadowRoot.getElementById("capture-status");
+    this.shadowRoot.getElementById("error").hidden = true;
+    label.textContent = t("Hledám potvrzené přenosy…", "Looking for acknowledged transfers…");
+    this.busy = true;
+    let worker, timer;
+    try {
+      worker = new Worker(`/withings_local_manager/android.js?v=${VERSION}`);
+      const {reports, error} = await new Promise((resolve, reject) => {
+        timer = setTimeout(reject, 45000);
+        worker.onerror = () => reject();
+        worker.onmessage = event => resolve(event.data);
+        worker.postMessage(file);
+      });
+      if (error) return this.error(error);
+      if (this.isConnected && this.tab === "backups" && start === this.data && this.scale === scale)
+        this.androidDialog(reports);
+    } catch { this.error("capture_worker"); }
+    finally {
+      clearTimeout(timer);
+      worker?.terminate();
+      this.busy = false;
+      label.textContent = "";
+    }
+  }
+  androidDialog(reports) {
+    const t = this.t.bind(this);
+    const dialog = document.createElement("dialog");
+    const count = n => this.lang === "cs"
+      ? n+" "+(n === 1 ? "profil" : n < 5 ? "profily" : "profilů")
+      : n+" "+(n === 1 ? "profile" : "profiles");
+    dialog.className = "key-dialog capture";
+    dialog.setAttribute("aria-labelledby","capture-title");
+    dialog.innerHTML = `<h2 id="capture-title">${t("Import z Androidu","Import from Android")}</h2>
+      <label>${t("Potvrzený přenos","Acknowledged transfer")}<select>${reports.map((r,i) =>
+        `<option value="${i}">${esc(new Date(r.at).toLocaleString(this.locale))} · ${count(r.users.length)}${r.identity ? " · …"+esc(r.identity.slice(-5)) : ""}</option>`
+      ).join("")}</select></label>
+      <p id="capture-privacy">${t("Do HA se pro porovnání odešlou jen údaje o vybraném přenosu, osobách a obrazovkách. Záznam zůstane v prohlížeči.", "Only the selected transfer metadata, profile fields and screens go to HA for comparison. The log stays in your browser.")}</p>
+      <div id="differences"></div>
+      <div class="actions"><button type="button" class="cancel">${t("Zrušit","Cancel")}</button>
+      <button type="button" class="primary">${t("Porovnat s HA","Compare with HA")}</button></div>`;
+    const select = dialog.querySelector("select"), apply = dialog.querySelector(".primary");
+    const cancel = dialog.querySelector(".cancel"), body = dialog.querySelector("#differences");
+    const rev = this.data.revision, scale = this.scale;
+    const send = (action, params) => this._hass.callWS({type:API, action, revision:rev,
+      ...(scale ? {scale} : {}), ...params});
+    let review, saving = false;
+    const clear = () => {
+      if (review) send("android_cancel",{token:review.token}).catch(() => {});
+      review = null;
+      body.replaceChildren();
+      dialog.querySelector("#capture-privacy").hidden = false;
+      apply.disabled = false;
+      apply.textContent = t("Porovnat s HA","Compare with HA");
+    };
+    const choices = () => [...body.querySelectorAll("input:checked")].map(b => Number(b.value));
+    body.onchange = () => {
+      apply.disabled = !choices().length;
+      apply.textContent = t("Uložit do návrhu","Save to draft") + " (" + choices().length + ")";
+    };
+    select.onchange = clear;
+    cancel.onclick = () => dialog.close();
+    dialog.oncancel = e => { if (saving) e.preventDefault(); };
+    dialog.onclose = () => { clear(); dialog.remove(); };
+    apply.onclick = async () => {
+      if (saving) return;
+      select.disabled = apply.disabled = cancel.disabled = saving = true;
+      try {
+        if (!review) {
+          review = await send("android_preview", {data:reports[select.selectedIndex]});
+          if (!dialog.open) return clear();
+          dialog.querySelector("#capture-privacy").hidden = true;
+          body.innerHTML = this.androidChanges(review);
+          body.onchange();
+          return;
+        }
+        const result = await send("android_apply", {token:review.token, confirmed:true,
+          data:{selected:choices()}, include_scale_backup:true});
+        review = null;
+        dialog.close();
+        if (this.scale === scale && this.isConnected) {
+          this.data = result;
+          this.render();
+          this.shadowRoot.getElementById("capture-status").textContent =
+            t("Návrh uložen. Předchozí stav je v automatických zálohách. Váha se nezměnila.",
+              "Draft saved. The previous draft is in automatic backups. The scale is unchanged.");
+        }
+      } catch (e) {
+        dialog.close();
+        this.error(e.code);
+      } finally {
+        saving = select.disabled = cancel.disabled = false;
+      }
+    };
+    this.shadowRoot.append(dialog);
+    dialog.showModal();
+  }
+  androidChanges(review) {
+    const t = this.t.bind(this);
+    const fields = {name:t("Jméno","Name"), initials:t("Iniciály","Initials"),
+      birth_date:t("Narození","Birth date"), sex:t("Pohlaví","Sex"), height_cm:t("Výška","Height"),
+      weight_kg:t("Hmotnost","Weight"), screens:t("Obrazovky","Screens")};
+    const format = (key,v) => {
+      if (key === "screens") return v.map(s => this.title(s)).join(" → ");
+      if (key === "height_cm") return v.toLocaleString(this.locale)+" cm";
+      if (key === "weight_kg") return this.weight(v)+" kg";
+      if (key === "sex") return {male:t("Muž","Male"),female:t("Žena","Female")}[v] || "—";
+      return v || "—";
+    };
+    const rows = review.rows.map(({before,after,reason},i) => {
+      const blocked = ["conflict","archived"].includes(reason);
+      const changes = Object.keys(fields).filter(key => before
+        ? JSON.stringify(before[key]) !== JSON.stringify(after[key]) : !["name","initials"].includes(key));
+      const status = blocked ? (reason === "conflict" ? t("Konflikt přiřazení","Conflicting assignment") :
+        t("Archivovaný profil","Archived profile")) : !changes.length ? t("Beze změny","Unchanged")
+        : !before ? t("Přidat","Add") : t("Upravit","Update");
+      return `<div class="member"><label><input type="checkbox" value="${i}" ${blocked || !changes.length ? "disabled" : ""}>
+        <b>${esc(after.name)} · ${esc(after.initials)}</b><span class="chip">${status}</span></label>
+        <dl>${changes.map(k=>`<dt>${fields[k]}</dt><dd>${before ? `<del>${esc(format(k,before[k]))}</del> → ` : ""}${esc(format(k,after[k]))}</dd>`).join("")}</dl></div>`;
+    }).join("");
+    return `<p class="source ${review.verified ? "match" : ""}">${review.verified ? t("Adresa váhy odpovídá.","Scale address matches.") :
+      t("Adresu váhy nelze ověřit. Zkontroluj osoby i čas záznamu.","Scale address unverified. Check the people and capture time.")}</p>
+      <p>${t("Vyber osoby. HA zálohuje návrh a upraví jen vybrané profily. Přiřazení měření ani váha se nezmění.",
+        "Choose people. HA backs up the draft and updates selected profiles only. Reading assignments and the scale stay unchanged.")}</p>
+      ${review.kept ? `<p>${t("Mimo přenos zůstává v návrhu", "Draft profiles outside this transfer")} · ${Number(review.kept)}</p>` : ""}${rows}`;
+  }
   backups() {
     const t = this.t.bind(this);
     return `<h2>${t("Zálohy profilů a obrazovek", "Profile and screen backups")}</h2>
       <p class="hint">${t("Obnova nahradí jen návrh v HA. Přenos do váhy potvrdíš zvlášť v záložce Váha.", "Restoring replaces only the draft in HA. Confirm delivery separately on the Scale tab.")}</p>
       <div class="actions">${button("backup", t("Vytvořit zálohu", "Create backup"), "", "primary")}${button("export", t("Stáhnout aktuální", "Download current"))}${button("import", t("Načíst JSON", "Import JSON"))}
       <input id="upload" type="file" accept=".json,application/json" hidden></div>
+      <section><h2>${t("Import z Androidu","Import from Android")}</h2>
+        <p class="hint">${t("Vyber btsnoop_hci.log nebo ZIP s hlášením Androidu. Celý soubor se zpracuje v prohlížeči. Před uložením vybereš osoby a zkontroluješ změny.",
+          "Choose btsnoop_hci.log or an Android bugreport ZIP. Your browser reads the file locally. Choose people and review changes before saving.")}</p>
+        ${button("android-log",t("Vybrat záznam Bluetooth","Choose Bluetooth log"))}
+        <input hidden type="file" id="android-log" accept=".log,.last,.zip,.btsnoop,application/zip">
+        <div role="status" id="capture-status"></div></section>
       <p class="hint">${t("Uchováváme posledních 20 automatických záloh a až 10 ručních. Stažený JSON obsahuje osobní údaje bez šifrování. Ulož ho bezpečně.", "Keeps 20 automatic and up to 10 manual backups. Downloaded JSON contains unencrypted personal data. Store it securely.")}</p>
       ${this.data.backups.map((b) => this.backupCard(b)).join("")}`;
   }
   form() {
-    const t = this.t.bind(this),
-      p = this.editor;
+    const t = this.t.bind(this), p = this.editor, reader = this.isReader(p.id);
+    const preparing = this.preparing(p.id);
+    const local = this.data.detection?.local_only && !preparing;
+    const takeover = preparing || (reader && this.data.sync?.writes === "profiles" && !local);
+    const proposed = (preparing && !this.data.prepared?.includes(p.id)) || (this.needsPlan(p.id) && !local);
+    const help = local && reader
+      ? t("Hmotnost a čas se ukládají vždy. Zde vybereš, co má HA přijímat. Obrazovky váhy se nezmění.", "Weight and time are always recorded. Choose what HA receives. The scale screens stay unchanged.")
+      : proposed ? t("Vážení neobsahuje iniciály ani pořadí obrazovek. Níže je návrh. Ověř iniciály a vyber požadované obrazovky.", "Readings omit initials and screen order. Check the suggested initials and choose the screens you want.")
+      : t("Hmotnost je vždy první. Další obrazovky můžeš vybrat a seřadit.", "Weight always comes first. Select and reorder additional screens.");
     return `<form autocomplete="off"><h2>${p.id ? t("Upravit profil", "Edit profile") : t("Nový profil", "New profile")}</h2><div class="grid">
     <label>${t("Jméno", "Name")}<input name="name" required maxlength="40" value="${esc(p.name)}"></label>
     <label>${t("Iniciály na váze (1–3 znaky A–Z, 0–9)", "Scale initials (1–3 characters A–Z, 0–9)")}<input name="initials" required maxlength="3" pattern="[a-zA-Z0-9]{1,3}" value="${esc(p.initials)}"></label>
-    <label>${t("Datum narození (volitelné)", "Birth date (optional)")}<input type="date" name="birth_date" value="${esc(p.birth_date)}"></label>
+    <label>${takeover ? t("Datum narození", "Birth date") : t("Datum narození (volitelné)", "Birth date (optional)")}<input type="date" name="birth_date" ${takeover ? "required" : ""} value="${esc(p.birth_date)}"></label>
     <label>${t("Pohlaví", "Sex")}<select name="sex">${[
       ["unspecified", t("Neuvedeno", "Unspecified")],
       ["female", t("Žena", "Female")],
@@ -1534,21 +2323,24 @@ class WithingsManager extends HTMLElement {
     ]
       .map(
         ([v, n]) =>
-          `<option value="${v}" ${p.sex === v ? "selected" : ""}>${n}</option>`,
+          `<option value="${v}" ${takeover && v === "unspecified" ? "disabled" : ""} ${p.sex === v ? "selected" : ""}>${n}</option>`,
       )
       .join("")}</select></label>
     <label>${t("Výška", "Height")} (cm)<input type="number" step="0.1" min="0.1" max="300" required name="height_cm" value="${p.height_cm}"></label>
     <label>${t("Orientační hmotnost", "Reference weight")} (kg)<input type="number" step="0.01" min="0.01" max="300" required name="weight_kg" value="${formWeight(p.weight_kg)}"></label>
-    </div><h2>${t("Obrazovky váhy", "Scale screens")}</h2>
-    <p class="hint">${t("Hmotnost je vždy první. Další obrazovky můžeš vybrat a seřadit.", "Weight always comes first. Select and reorder additional screens.")}</p>
-    <div class="actions">${button("minimal", t("Jen hmotnost", "Weight only"))}${button("full", t("Všechny", "All screens"))}</div>
-    <div id="screens">${this.screenList()}</div>
-    <p class="hint">${this.canSync() ? (this.data.sync.writes === "screens"
+    </div><h2>${local && reader ? t("Příjem měření v HA","Readings in HA") : t("Obrazovky váhy", "Scale screens")}</h2>
+    <p class="hint">${help}</p>
+    ${local && reader
+      ? `<label><input id="receive-details" type="checkbox" ${p.screens.length > 1 ? "checked" : ""}>${t("Přijímat také tep a složení těla, pokud je váha změří", "Also receive heart rate and body composition when measured")}</label>`
+      : `<div class="actions">${button("minimal", t("Jen hmotnost", "Weight only"))}${button("full", t("Všechny", "All screens"))}</div>
+    <div id="screens">${this.screenList()}</div>`}
+    <p class="hint">${takeover ? t("První přenos vyžaduje kontrolu celého seznamu. Po potvrzení se nastavení odešle při dalším vážení.", "Review the full list before the first transfer. After confirmation, settings are sent at the next weigh-in.")
+      : this.canSync() ? (this.data.sync.writes === "screens"
       ? t("Při dalším vážení se přenesou jen změny obrazovek. Úpravy osob zůstanou v HA.", "Screen-only edits sync at the next weigh-in. Personal details stay in HA.")
       : t("Uložením zařadíš celý seznam k přenosu při dalším vážení. Nové uložení nahradí čekající změny.", "Saving queues the full list for the next weigh-in, replacing any waiting changes."))
       : t("Uloží se pouze návrh v HA.", "Only the local draft will be saved.")}</p>
     <div class="row end"><div class="actions"><button type="submit" class="primary">${this.canSync() ? t("Uložit", "Save") : t("Uložit v HA", "Save in HA")}</button>${button("cancel", t("Zrušit", "Cancel"))}</div>
-    ${p.id ? button("delete", t("Smazat profil", "Delete profile"), p.id, "danger") : ""}</div></form>`;
+    ${p.id && !reader ? button("delete", t("Smazat profil", "Delete profile"), p.id, "danger") : ""}</div></form>`;
   }
   screenList() {
     const list = this.editor.screens;
@@ -1567,6 +2359,9 @@ class WithingsManager extends HTMLElement {
   }
   save(form) {
     const data = Object.fromEntries(form);
+    if ((this.preparing(this.editor.id) || (this.isReader(this.editor.id) &&
+        this.data.sync?.writes === "profiles" && !this.data.detection.local_only)) && !["male","female"].includes(data.sex))
+      return this.error("details");
     data.name = data.name.trim();
     data.initials = data.initials.toUpperCase();
     // A screen edit must not round an imported weight into a profile change.
@@ -1581,7 +2376,7 @@ class WithingsManager extends HTMLElement {
     const id = this.editor.id;
     const sync = !!this.canSync() && (this.data.sync.writes === "profiles" ||
       Object.keys(data).every(k => k === "screens" || data[k] === this.editor[k]));
-    this.load(id ? "edit" : "add", { ...(id ? { target: id } : {}), data, sync });
+    this.load(this.needsPlan(id) ? "edit_reader" : id ? "edit" : "add", { ...(id ? { target: id } : {}), ...(this.preparing(id) ? {prepare_member:true} : {}), data, sync });
   }
   confirmChange(count) {
     return confirm(
@@ -1611,6 +2406,7 @@ class WithingsManager extends HTMLElement {
     }
   }
   stopSetupChecks() {
+    this.scanRun++;
     clearTimeout(this.checkTimer);
     clearTimeout(this.findTimer);
     this.checkRun++;
@@ -1649,7 +2445,7 @@ class WithingsManager extends HTMLElement {
     this.deviceBusy = true;
     const revision = this.data.revision;
     try {
-      const answer = await this._hass.callWS({
+      const answer = await this.callWS({
         type: "withings_local_manager/device",
         action,
         revision,
@@ -1734,7 +2530,7 @@ class WithingsManager extends HTMLElement {
     const request = (this.statsRequest = {});
     let data;
     try {
-      data = await this._hass.callWS({
+      data = await this.callWS({
         type: "withings_local_manager/device",
         action: "diagnostics",
       });
@@ -1850,13 +2646,22 @@ class WithingsManager extends HTMLElement {
       `<dl>${rows
         .map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`)
         .join("")}</dl>`;
+    const saved = data.last_reading;
+    const result = saved?.kind === "guest" ? t("Host", "Guest")
+      : saved?.kind === "archived" ? t("Archivovaný profil", "Archived profile")
+      : this.pulseBadge(saved?.pulse);
+    const reading = d.phase === "complete" && !d.queued && data.problem === "none" && saved
+      ? `<div class="row"><small>${t("Poslední uložené vážení", "Latest saved weighing")} · ${at(saved.at)}</small>${result}</div>`
+      : "";
     const overview = `<div class="row"><h2>${title}</h2><span class="chip ${esc(d.phase)}">${phases[d.phase]}</span></div>
       ${metrics([
         [t("Poslední úspěšný přenos", "Last successful transfer"), at(d.success)],
         [t("Fronta měření", "Reading queue"), d.queued ? d.queued + " / " + d.capacity : t("Prázdná", "Empty")],
         [t("Signál Bluetooth", "Bluetooth signal"), d.rssi ? d.rssi + " dBm" : "—"],
       ])}
-      ${d.phase === "failed" ? `<p class="warn">${phases[d.error_phase]} · ${errors[d.error]}</p>` : ""}
+      ${reading}
+      ${data.pending_pulses ? `<p class="hint">${t("Tep čeká na hmotnost", "Heart rate awaiting weight")} · ${esc(data.pending_pulses)}</p>` : ""}
+      ${d.phase === "failed" ? `<p class="warn">${phases[d.error_phase]} · ${errors[d.error]}. ${t("Z tohoto pokusu nelze posoudit tep.", "This attempt cannot confirm heart rate.")}</p>` : ""}
       ${data.routes === false ? `<p class="warn">${t("Proxy zatím nepotvrdila profily.", "Waiting for proxy profile confirmation.")}</p>` : ""}
       ${d.storage === "error" ? `<p class="warn">${t("Záloha ve flash není spolehlivá. Nech proxy zapnutou, dokud HA frontu nepřevezme.", "Flash backup unavailable. Keep the proxy powered until HA drains the queue.")}</p>` : ""}
       ${issues[data.problem] ? `<p class="warn">${issues[data.problem]}</p>` : ""}`;
@@ -1880,6 +2685,8 @@ class WithingsManager extends HTMLElement {
       <h3>${t("Uložení v Home Assistantu", "Home Assistant storage")}</h3>
       ${metrics([
         [t("Kapacita fronty", "Queue capacity"), d.capacity],
+        [t("Konflikty hmotnosti v proxy", "Weight conflicts on proxy"), d.conflicts ?? "—"],
+        [t("Konflikty hmotnosti v HA", "Weight conflicts in HA"), data.conflicts ?? "—"],
         [t("Ochrana fronty", "Queue protection"), storage[d.storage]],
         [
           t("Profily v proxy", "Proxy profiles"),
@@ -2081,11 +2888,17 @@ class WithingsManager extends HTMLElement {
           : dev.token
             ? `${review}<p class="error">${dev.mode === "screens" ? t("Odešle se celý seznam obrazovek. Profily se nezmění.", "Replace all screen preferences. Profiles stay unchanged.") : t("Odešle se celý seznam osob a obrazovek včetně všech uvedených změn.", "Replace the complete roster and screen preferences with the proposed settings.")}</p>
       ${dev.durable && dev.mode === "screens" ? `<p>${t("Po potvrzení bude čekat jen tento seznam. Pokud nepřijde potvrzení příjmu, proxy přenos zopakuje při dalším vážení známé osoby.", "Only this list will remain queued. If the acknowledgement is lost, the proxy will retry at the next recognized weigh-in.")}</p>` : ""}
-      ${dev.profile_queue ? `<p class="hint">${t("Před odesláním HA uloží poslední známý seznam. Proxy počká na vážení bez časového limitu. Nepotvrzený zápis osob se automaticky neopakuje.", "HA saves the last known list before sending. The proxy waits for a weigh-in without a deadline. An unacknowledged roster is never replayed automatically.")}</p>` : ""}
-      ${dev.changes.added.length ? `<p class="hint">${t("Senzory správce se vytvoří po potvrzení profilu. Samostatné senzory ESPHome vyžadují vlastní nastavení.", "Manager sensors appear after acknowledgement. Separate ESPHome sensors require configuration.")}</p>` : ""}
+      ${dev.profile_queue && !dev.initial ? `<p class="hint">${t("Před odesláním HA uloží poslední známý seznam. Proxy počká na vážení bez časového limitu. Nepotvrzený zápis osob se automaticky neopakuje.", "HA saves the last known list before sending. The proxy waits for a weigh-in without a deadline. An unacknowledged roster is never replayed automatically.")}</p>` : ""}
+      ${dev.initial ? `<label>${t("Kolik uživatelů má váha celkem?", "How many users are on the scale?")}<input type="number" id="member-count" min="1" max="8" step="1" required></label>
+      <p class="hint">${t("Váha neumí potvrdit úplnost seznamu. Původní nastavení nelze z vážení obnovit. Po potvrzení profilů i obrazovek HA uloží první úplnou zálohu.", "The scale cannot verify the roster. Weigh-ins cannot restore the original settings. HA saves a first full backup after both profiles and screens are acknowledged.")}</p>` : ""}
+      ${dev.adopting ? `<p class="error">${t("Převzít správu", "Take over management")} · ${dev.adopting.map(esc).join(", ")}<br>
+      ${t("ID, historie a senzory zůstanou stejné. Osobní údaje i obrazovky těchto profilů se nahradí návrhem z HA. Chybějící osoba by byla z váhy odstraněna.", "IDs, history and sensors stay the same. HA will replace the personal details and screens of these profiles. Anyone missing from the list would be removed from the scale.")}</p>`
+      : dev.changes.added.length ? `<p class="hint">${t("Senzory správce se vytvoří po potvrzení profilu. Samostatné senzory ESPHome vyžadují vlastní nastavení.", "Manager sensors appear after acknowledgement. Separate ESPHome sensors require configuration.")}</p>` : ""}
       ${dev.changes.removed.length ? `<p class="error"><label><input id="remove-confirmed" type="checkbox">${t("Souhlasím s odebráním z váhy", "Remove from the scale")} · ${dev.changes.removed.map(esc).join(", ")}</label></p>` : ""}
       ${dev.recovery ? `<p class="error"><label><input id="retry-confirmed" type="checkbox">${t("Zkontroloval jsem váhu a chci znovu odeslat tento původní seznam.", "I checked the scale and want to resend this original list.")}</label></p>` : ""}
-      <label><input id="reviewed" type="checkbox">${t("Ověřil jsem všechny profily. Od poslední zálohy ani přenosu se ve Withings nic nezměnilo.", "I reviewed all profiles and no other app has changed them since the last backup or transfer.")}</label>
+      <label><input id="reviewed" type="checkbox">${dev.adopting
+        ? t("Na seznamu jsou všichni uživatelé váhy. Ověřil jsem jejich údaje a souhlasím s převzetím správy.", "Everyone on the scale is listed. I verified the details and agree to take over management.")
+        : t("Ověřil jsem všechny profily. Od poslední zálohy ani přenosu se ve Withings nic nezměnilo.", "I reviewed all profiles and no other app has changed them since the last backup or transfer.")}</label>
       <div class="actions end">${button("dev-send", t("Potvrdit a odeslat", "Confirm and send"), "", "primary")}${button("dev-status", t("Zpět", "Back"))}</div>`
             : active
               ? ""
@@ -2107,13 +2920,15 @@ class WithingsManager extends HTMLElement {
             ? button("dev-pair", t("Spárovat váhu", "Pair scale"))
             : ""
     }${dev.can_pair && ["pairing", "pin"].includes(dev.pair) ? button("dev-stop_pair", t("Zrušit párování", "Cancel pairing")) : ""}`;
+    const guided = this.firstReader;
+    const missingBond = guided && dev.scale?.bond === "missing" && ["stored", "firmware"].includes(dev.key_source);
     return `<div class="row"><h2>${esc(dev.node)}</h2>${refresh}</div>
       ${dev.compatibility === "compatible" ? "" : this.versionNotice(dev)}
-      ${diagnostics}${transfer}
+      ${guided ? this.deviceGuide(dev) : diagnostics + transfer}
       <section class="tools">${this.associationForm(dev, active)}
-        ${this.fold("pairing", t("Párování Bluetooth", "Bluetooth pairing"), pair, active || dev.pair === "pair_failed")}
+        ${this.fold("pairing", t("Párování Bluetooth", "Bluetooth pairing"), pair, active || missingBond || dev.pair === "pair_failed")}
         ${settings}
-      </section>`;
+      </section>${guided ? diagnostics + transfer : ""}`;
   }
   lockHttpKey() {
     const trust = this.shadowRoot.getElementById("trust-http");
@@ -2194,7 +3009,7 @@ class WithingsManager extends HTMLElement {
         </span>
         <h2 id="key-title">${t("Uložit asociační klíč?", "Save association key?")}</h2>
       </div>
-      <div class="target" id="key-target"><small>${t("Cílová proxy", "Target proxy")}</small><b>${esc(dev.node)}</b></div>
+      <div class="target" id="key-target"><small>${t("Cílová proxy", "Target proxy")}</small><b>${esc(dev.node)}${this.scale ? " · " + esc(this.scale) : ""}</b></div>
       <p id="key-detail">${detail} ${t("Nastavení váhy se nezmění.", "Scale settings will stay the same.")}</p>
       <div class="actions">
         <button type="button" class="cancel" autofocus>${t("Zrušit", "Cancel")}</button>
@@ -2250,16 +3065,18 @@ class WithingsManager extends HTMLElement {
       if (!(await this.confirmAssociation(dev))) return;
       if (!input.isConnected || this.tab !== "device" || this.device !== dev ||
           this.data.revision !== req.revision || dev.node !== req.node) return;
-      const offer = await this._hass.callWS({...req, action: "prepare"});
+      const offer = await this.callWS({...req, action: "prepare"});
       const envelope = await this.sealKey(offer.public, raw);
       raw.fill(0);
       if (!this.isConnected || this.tab !== "device" || this.device !== dev) return;
-      const result = await this._hass.callWS({
+      const result = await this.callWS({
         ...req, action: "save", confirmed: true, token: offer.token,
         envelope,
       });
       if (result.source !== "stored") return this.error("key_storage");
       dev.key_source = result.source;
+      const fold = this.shadowRoot.getElementById("scale-key");
+      if (this.firstReader && fold) fold.open = false;
       if (this.isConnected && this.tab === "device" && this.device === dev) this.render();
     } catch (error) {
       this.error(error.code || "key_storage");
@@ -2301,9 +3118,14 @@ class WithingsManager extends HTMLElement {
       const recovery =
         this.shadowRoot.querySelector("#retry-confirmed")?.checked === true;
       if (this.device.recovery && !recovery) return this.error("recovery");
+      const count = this.shadowRoot.querySelector("#member-count")?.valueAsNumber;
+      if (this.device.initial && count !== this.device.adopting.length)
+        return this.error("member_count");
       return this.deviceRequest("send", {
+        ...(this.device.initial ? {member_count:count} : {}),
         target: this.device.token,
         confirmed: true,
+        ...(this.device.adopting ? {confirm_adoption: true} : {}),
         confirm_removal: removal,
         confirm_recovery: recovery,
       });
@@ -2313,6 +3135,31 @@ class WithingsManager extends HTMLElement {
     return this.deviceRequest(action);
   }
   command(cmd, id) {
+    if (cmd === "guide-start") return this.command("setup");
+    if (cmd === "guide-device") return this.command("device");
+    if (cmd === "guide-profiles") return this.command("profiles");
+    if (cmd === "recheck-users") return this.load("recheck_users", {confirmed: true});
+    if (cmd.startsWith("found-")) return this.foundDialog(cmd, id);
+    if (cmd === "people") {
+      this.stopDiagnostics();
+      clearTimeout(this.poll);
+      clearTimeout(this.learnTimer);
+      this.tab = "people";
+      this.directory = this.readings = null;
+      this.render();
+      return this.peopleRequest("list");
+    }
+    if (cmd === "person-read" || cmd === "person-page")
+      return this.peopleRequest("readings", cmd === "person-read" ? {person:id} : {person:this.readings.person, offset:Number(id)});
+    if (cmd.startsWith("person-")) return this.personDialog(cmd.slice(7),id);
+    if (cmd === "add-second") return this.addSecond(id);
+    if ((cmd === "scale-one" || cmd === "scale-two") && this.selectScale) {
+      if (this.deviceBusy || this.busy || this.editor) return;
+      const next = cmd === "scale-two" ? this.data.second_scale : null;
+      if (next !== this.scale) this.selectScale(next);
+      return;
+    }
+    if (cmd === "radio-scan") return this.findScales(true);
     if (cmd === "discover") return this.findScales();
     if (cmd === "use-scale") return this.chooseScale(id);
     if (cmd.startsWith("verify-")) return this.verifyReading(cmd.slice(7));
@@ -2331,6 +3178,8 @@ class WithingsManager extends HTMLElement {
       this.render();
       return this.setupRequest("scan");
     }
+    if (cmd === "confirm-manage" || cmd === "confirm-unlink")
+      return this.confirmSecond(cmd === "confirm-manage");
     if (cmd === "setup-import")
       return this.shadowRoot.querySelector("#roster-file").click();
     if (cmd.startsWith("setup-")) return this.setupRequest(cmd.slice(6));
@@ -2373,14 +3222,14 @@ class WithingsManager extends HTMLElement {
     }
     if (cmd === "dev-status") this.readDiagnostics();
     if (cmd.startsWith("dev-")) return this.deviceCommand(cmd.slice(4));
-    if (cmd === "device" || cmd === "back-scale") {
+    if (cmd === "device" || cmd === "back-scale" || cmd === "review-readers") {
       clearTimeout(this.learnTimer);
       this.tab = "device";
       this.stats = null;
       this.device = null;
       this.render();
       this.readDiagnostics();
-      return this.deviceRequest("status");
+      return this.deviceRequest(cmd === "review-readers" ? "preview" : "status");
     }
     const t = this.t.bind(this);
     if (cmd === "menu")
@@ -2417,7 +3266,12 @@ class WithingsManager extends HTMLElement {
               weight_kg: "",
               screens: ["weight"],
             }
-          : structuredClone(this.data.profiles.find((p) => p.id === id));
+          : structuredClone(this.household().find((p) => p.id === id));
+      if (this.needsPlan(id)) {
+        this.editor = {initials:"", birth_date:"", height_cm:"", weight_kg:"", sex:"unspecified", ...this.editor};
+        if (this.editor.screens.length > 1 && (!this.data.detection.local_only || this.preparing(id)))
+          this.editor.screens = ["weight","heart_rate","muscle_mass","fat_mass","visceral_fat"];
+      }
       this.render();
       this.shadowRoot.querySelector('[name="name"]').focus();
       return;
@@ -2438,6 +3292,7 @@ class WithingsManager extends HTMLElement {
       return;
     }
     if (cmd === "backup") return this.load("backup");
+    if (cmd === "android-log") return this.shadowRoot.getElementById("android-log").click();
     if (cmd === "import")
       return this.shadowRoot.querySelector("#upload").click();
     const profiles = id
@@ -2481,6 +3336,31 @@ class WithingsManager extends HTMLElement {
 }
 if (!customElements.get("withings-local-manager"))
   customElements.define("withings-local-manager", WithingsManager);
+
+// Each view has immutable routing. Retiring the old view also stops its timers
+// and keeps outstanding HA responses and PIN dialogs on the original scale.
+class WithingsScalePanel extends HTMLElement {
+  set hass(value) {
+    this.currentHass = value;
+    if (!this.view) this.show(null);
+    else this.view.hass = value;
+  }
+  show(identity, openDevice = false) {
+    this.style.display = "block";
+    this.style.height = "100%";
+    const view = document.createElement("withings-local-manager");
+    view.scale = identity;
+    view.openDevice = openDevice;
+    view.selectScale = (next, open) => {
+      if (this.view === view) this.show(next, open);
+    };
+    this.view = view;
+    this.replaceChildren(view);
+    view.hass = this.currentHass;
+  }
+}
+if (!customElements.get("withings-scale-panel"))
+  customElements.define("withings-scale-panel", WithingsScalePanel);
 
 // Generated by tools/http-key/build.mjs — npm ci && npm run build in tools/http-key
 /*! node-forge (BSD-3-Clause)
