@@ -375,6 +375,7 @@ async def ws_manager(hass, connection, msg):
                 "pair",
                 "pin",
                 "stop_pair",
+                "provision",
                 "preview",
                 "send",
                 "cancel",

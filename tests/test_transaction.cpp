@@ -165,7 +165,7 @@ int main() {
     assert(prov.dispatch(now, access, "provision", "", "") == "busy");
     assert(prov.dispatch(now, access, "stop_pair", "", "") == "|idle|pair_cancelled" && aborts == 1);
     prov.device_info = [] { return "02:00:00:00:00:01||101"; };
-    assert(prov.dispatch(now, access, "info", "", "") == "1|0.16.0|WBS13|0|02:00:00:00:00:01||101provision");
+    assert(prov.dispatch(now, access, "info", "", "") == "1|0.16.0|WBS13|0|02:00:00:00:00:01||101|provision");
     std::puts("PASS own-key provisioning verb gating and capability token");
   }
   Control screens;

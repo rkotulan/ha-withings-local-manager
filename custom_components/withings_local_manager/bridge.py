@@ -22,8 +22,13 @@ ADDRESS = re.compile(r"(?:[a-f0-9]{2}:){5}[a-f0-9]{2}", re.IGNORECASE)
 def decode_info(value):
     """Only protocol 1 is supported. Firmware patch versions may differ."""
     parts = value.split("|")
-    require(len(parts) == 7, "incompatible")
-    protocol, version, model, history, address, identity, ids = parts
+    require(len(parts) in (7, 8), "incompatible")
+    # A provisioning-capable node appends an eighth "provision" capability
+    # field. It is separate from the member ids slot because such a node has
+    # real members, unlike learning and managed nodes whose token stands alone.
+    provision = len(parts) == 8
+    require(not provision or parts[7] == "provision", "incompatible")
+    protocol, version, model, history, address, identity, ids = parts[:7]
     require(
         protocol == "1" and model in SCALE_MODELS and history in ("0", "1"), "incompatible"
     )
@@ -47,6 +52,7 @@ def decode_info(value):
         "version": version,
         "model": model,
         "managed": ids == "managed",
+        "provision": provision,
         "address": address.upper(),
         "identity": identity.upper(),
         "users": sorted(map(int, users)),
@@ -611,7 +617,7 @@ class Bridge:
             require(message.get("revision") == state["revision"], "stale")
         initial = bool(self.data.get("local_only"))
         if initial:
-            require(action in ("status", "pair", "stop_pair", "pin", "preview", "send", "cancel"), "disabled")
+            require(action in ("status", "pair", "stop_pair", "pin", "provision", "preview", "send", "cancel"), "disabled")
             if action == "cancel":
                 require(pending and pending.get("initial"), "disabled")
         if action == "pin":
@@ -658,6 +664,14 @@ class Bridge:
             else:
                 require(not pairing, "pending")
                 result = await self.call("pair")
+        elif action == "provision":
+            # Own-key provisioning of a factory unit. The minted key must already
+            # be stored on the node (delivered via key_save); the manager and
+            # firmware both refuse an installed scale.
+            require(self.info and self.info.get("provision"), "disabled")
+            require(can_pair and not pending and not pairing, "pending")
+            self.preview = None
+            result = await self.call("provision")
         elif action == "cancel":
             require(pending and pending["ticket"] == message.get("target"), "stale")
             if self.queued_screens and result[:2] == ["", "idle"]:
@@ -761,6 +775,7 @@ class Bridge:
             "firmware": (self.info or {}).get("version"),
             "pair": result[2],
             "can_pair": can_pair,
+            "provision": bool(self.info and self.info.get("provision")),
             "writes": writes,
             "screens_only": screens_only,
             "durable": self.queued_screens if pending else durable and screens_only,

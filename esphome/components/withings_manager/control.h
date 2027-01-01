@@ -155,7 +155,8 @@ class Control {
     }
     if (op == "info" && device_info)
       return std::string("1|0.16.0|") + WBS13::code + "|" + (history_enabled ? "1|" : "0|") + device_info() +
-             (learning_ ? "learn" : managed_members ? "managed" : provisioning_allowed_ ? "provision" : "");
+             (learning_ ? "learn" : managed_members ? "managed" : "") +
+             (provisioning_allowed_ ? "|provision" : "");
     if (learning_ && !managed_writes_ && (op == "queue" || op == "profiles" || op == "screens")) return "rejected";
     if (learning_ && !managed_writes_ && history_enabled && op.compare(0, 6, "learn_") == 0) {
       tick(now);
