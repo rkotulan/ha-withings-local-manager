@@ -90,7 +90,7 @@ The HA reading check watches new rows saved by the normal ESPHome queue consumer
 
 Not implemented. This records the firmware-side framing from a static and Unicorn study of firmware 1311 (BodySmart M18/M19 notes), for a possible future provisioning path on a **factory** or `association_required` scale only. Never on an installed scale: overwriting the association secret would break the Withings app link.
 
-Principle: do not recover the Withings key. Generate a fresh 32-byte association key on the ESP32 (hardware RNG, as the scale does for its own challenge), write it to the scale during the open setup window, then keep it as `scale_association_key`. The key never leaves the ESP32.
+Principle: do not recover the Withings key. Mint a fresh 32-byte association key, write it to the scale during the open setup window, and keep it as the proxy's `scale_association_key`. Where the key is minted, and whether HA retains an encrypted backup, is an implementation choice — the design below mints it in HA and backs it up there so a proxy can be replaced without re-provisioning. The firmware framing is identical either way.
 
 Auth gate. The firmware dispatcher serves most commands only when a session is authenticated, or while an internal "auth required" flag is clear. That flag is cleared by the device's own setup/listen state (entered from boot in the unprovisioned state, an internal event, or a `device_setup listen` / `btconnect` console command) — not by a remote request. In that window the unauthenticated whitelist (257 hello, 296 probe, 341 MTU) is bypassed and the secret write is accepted without the 296 proof.
 
@@ -106,15 +106,15 @@ Unconfirmed, needs a factory unit: the exact trigger into the setup window on a 
 
 This maps the theoretical framing above onto the existing client. It describes intended behaviour only; no code is written yet. Names reference the current sources: `session.h`, `transport.h`, `key_store.h`, `control.h`, `body_smart.cpp` and the two `__init__.py` files.
 
-The design reuses the provisioning path that pairing already follows (setup advertisement with the zero identity at the configured address, `candidate(..., setup=true)`), and differs from ordinary pairing in exactly one respect: instead of assuming the scale already knows the key, the proxy generates the key and writes it to a factory scale before setup completes. Ordinary pairing on an installed scale is unchanged.
+The design reuses the provisioning path that pairing already follows (setup advertisement with the zero identity at the configured address, `candidate(..., setup=true)`), and differs from ordinary pairing in exactly one respect: instead of assuming the scale already knows the key, a freshly minted key is written to a factory scale before setup completes. The key is minted in HA and kept there (encrypted) as a backup, then delivered to the proxy through the existing managed-key pipeline (`key_transfer.py` → `key_save`); the proxy only writes the already-stored key to the scale. Ordinary pairing on an installed scale is unchanged.
 
 #### Configuration surface
 
 A new opt-in `provision_key: true` on `body_smart`, defaulting to false. It is accepted only together with, and validated in `body_smart/__init__.py` (`validate_members`) against, the following:
 
 - `allow_pairing: true` — provisioning is a pairing operation and reuses its radio path and 90-second window.
-- `allow_key_update: true` — the generated key must be persisted through the existing `USE_WLM_KEY_STORE` path (see *Persistence*). Without it there is nowhere durable to keep the key, so the option is refused.
-- `association_key` omitted — a compiled key would contradict a freshly generated one. Provisioning produces the key; it is never an input.
+- `allow_key_update: true` — the minted key is delivered and persisted through the existing `key_save` / `USE_WLM_KEY_STORE` path (see *Persistence*). Without it there is no sealed key store on the node, so the option is refused.
+- `association_key` omitted — a compiled key would contradict a freshly minted one. The key arrives at runtime through `key_save`, never as a compiled input.
 - not `inspect_only`, not `learn_members`, not `managed_members` — those modes exclude key writes already.
 
 `device_address`/`address_from_ha` follow the normal pairing rules for reaching a factory unit. Leaving `provision_key` off keeps ordinary nodes byte-for-byte as today.
@@ -130,8 +130,8 @@ PROBE (cmd 257) : require pairing && device.installed && firmware==1311  → REA
 Provisioning adds a parallel branch guarded by the new `provisioning` session flag (set from `begin()` like `pairing`). A factory scale reports `device.uninstalled` (tag 300 value 1, `Identity::parse`), which the installed branch refuses, so the two paths never overlap.
 
 ```
-PROBE (cmd 257) : require provisioning && device.uninstalled && firmware==1311
-                  → generate key once (see below), send cmd 308 field 310 = [32][key]
+PROBE (cmd 257) : require provisioning && device.uninstalled && firmware==1311 && key present
+                  → send the stored key: cmd 308 field 310 = [32][key]
                   → step = PROVISION
 PROVISION       : require cmd 308 reply ok                → step = SETUP, send 275
 SETUP (cmd 275) : ok → paired = true                     → step = LEAVE, send 272
@@ -140,7 +140,7 @@ LEAVE (cmd 272) : ok                                      → step = FINISHED, p
 
 New enum member `Step::PROVISION` between `PROBE` and `REASON`. The 296 proof is never sent in the provisioning branch — the firmware accepts 308 unauthenticated inside its own setup window. Whether a 273 `REASON` exchange is needed before or after 308, or the flow goes straight from 308 to 275, is an open question (below); the step is written so a `REASON` hop can be inserted without disturbing the rest.
 
-Key generation happens once per session, in the proxy, using the hardware RNG already used for the challenge nonce (`esp_fill_random`, `body_smart.cpp` `proof_`). 32 printable bytes in the range 33–126, to match what `KeyStore` accepts and what the firmware stores as a NUL-terminated blob. The generated key is held in RAM and only committed after `LEAVE` confirms the scale accepted it.
+The key is not minted on the proxy. It is minted in HA, backed up there, and delivered ahead of provisioning through the existing `key_save` path, so by the time provisioning starts the node already holds it (`key_source == stored`). The `PROVISION` step therefore requires a present key and refuses to start without one; it writes that stored key verbatim (32 printable bytes, range 33–126, matching what the firmware stores as a NUL-terminated blob). Nothing is committed to flash during provisioning — the key was already sealed by `key_save` — so a failed write leaves the node's stored key intact for a retry.
 
 Installation-state reporting. The existing `observed_scale` hook that fills `scale_status` `installation` fires only on the `REASON` step (`body_smart.cpp`, guarded by `step == REASON`). The provisioning branch never reaches `REASON`, so it must report the parsed identity (firmware and factory state) itself at `PROBE`; otherwise `installation` stays `unknown` and the factory gate used by the dispatch and UI below never activates.
 
@@ -159,14 +159,11 @@ The frame shape is checked exactly as 296 and the setting writes are checked: fi
 
 #### Persistence (`key_store.h`)
 
-The generated key must survive a reboot as safely as an HA-delivered key, but it is born on the ESP32, so the existing HA→proxy sealing in `key_transfer.py` does not apply. Chosen approach: **seal locally with the same wrapping KEK**, so the stored record is identical in format to an HA-sent one and there is a single NVS record type.
+No new firmware crypto. Because the key is minted in HA and delivered through the existing `key_transfer.py` → `key_save` → `KeyStore::save` pipeline, it is sealed and stored exactly like a managed Withings key: under the same wrapping KEK (`wrapping_`, HKDF-SHA256 of the node API key), as the same 60-byte NVS record, reported as `key_source = stored`. `key_store.h` is unchanged. Earlier drafts that minted on the ESP and added a `seal_local` path, or a distinct `generated` source, are dropped as unnecessary.
 
-- `USE_WLM_KEY_STORE` is already compiled in whenever `allow_key_update` is set; the 32-byte wrapping KEK (`wrapping_`, HKDF-SHA256 of the node API key) is in scope.
-- Add `KeyStore::seal_local(const std::string& plain, std::string& active)`: AES-256-GCM encrypt the 32 plaintext bytes under the KEK with a fresh 12-byte nonce and the same AAD `wlm/v1|address|identity`, producing the 60-byte `Record`, then write and read-back-verify through the existing `save()` machinery. On success `active` becomes the key and `key_source` becomes `stored` — indistinguishable from an HA transfer, by design, because the trust root (the compiled KEK) is the same.
-- AAD binding: the record is tied to `address` and `identity`, so the seal must use the exact pair a later normal session will use to `load()`. A factory unit reached through `address_from_ha` may not have its internal identity bound yet; bind it (or defer the seal until it is known) before sealing, or the record fails the AAD check on the next boot and loads as `storage_error`.
-- Persist only after the scale confirms setup (`LEAVE` reached), never on send. Do not retry an uncertain write; a later `scale_status` read is read-only, as with `key_save`.
+The key is already stored before provisioning writes it to the scale, so nothing new is committed to flash during the 308 write. A failed or cancelled provisioning leaves the stored key intact for a retry.
 
-An alternative — a distinct `key_source: "generated"` storing a separate plaintext-free record — was rejected: it duplicates the record format and the reader for no security gain, since both ultimately rest on the compiled KEK (`README.md` already notes the compiled wrapping key does not resist full firmware extraction).
+AAD binding still applies: the record is tied to `address` and `identity` (`wlm/v1|address|identity`). A factory unit reached through `address_from_ha` must have its internal identity bound before `key_save`, or the record fails its AAD check on the next boot and loads as `storage_error` — the same rule as for a managed key.
 
 #### Manager dispatch (`control.h`)
 
@@ -177,19 +174,29 @@ A dedicated verb `provision` / `provision_start`, separate from `pair`, exactly 
 - `allow_pairing` is on (`can_pair`) and no job, pairing or sampling is in flight;
 - the request carries an explicit confirmation, mirroring how `key_save` requires a deliberate admin action.
 
-It reuses the existing `pair_state_` progression (`pairing → [pin] → verifying → paired` / `pair_failed`) so the manager, bridge and panel need no new status vocabulary. On success `key_status` reports `stored` (the locally sealed record) and `scale_status` reports the post-setup `installation`. The `info` capability field is today a single mutually-exclusive slot (`learn` / `managed` / empty, `control.h`), so provisioning capability cannot simply be appended beside them: widen it to a delimited list or add a separate capability field, so the panel can tell a provisioning-capable node from an ordinary one without probing.
+It reuses the existing `pair_state_` progression (`pairing → [pin] → verifying → paired` / `pair_failed`) so the manager, bridge and panel need no new status vocabulary. `provision` is refused unless the node already holds the minted key (`key_source == stored`), since the proxy does not mint it. On success `key_status` stays `stored` and `scale_status` reports the post-setup `installation`. The `info` capability field is today a single mutually-exclusive slot (`learn` / `managed` / empty, `control.h`), so provisioning capability cannot simply be appended beside them: widen it to a delimited list or add a separate capability field, so the panel can tell a provisioning-capable node from an ordinary one without probing.
 
 #### UI and pairing flow (`panel.js`)
 
 The panel already has every surface this needs; provisioning slots into three of them rather than adding a new screen.
 
-1. **Factory state stops being a dead end.** Today a factory scale ends the guided wizard and the diagnostics note with "activate with the manufacturer" (`deviceGuide`, the `installation === "factory"` branch, and the diagnostics factory note). On a provisioning-capable node this becomes an actionable step: the 5-step guide (`Connect ESP32 → Find your scale → Enter the association key → Check Bluetooth pairing → Weigh in`) keeps its shape, but step 3 offers **"Generate a new key on the ESP32"** instead of "Enter the existing key" when the scale reports factory and the node advertises `provision`. A node without the capability keeps today's dead-end copy unchanged.
+1. **Factory state stops being a dead end.** Today a factory scale ends the guided wizard and the diagnostics note with "activate with the manufacturer" (`deviceGuide`, the `installation === "factory"` branch, and the diagnostics factory note). On a provisioning-capable node this becomes an actionable step: the 5-step guide (`Connect ESP32 → Find your scale → Enter the association key → Check Bluetooth pairing → Weigh in`) keeps its shape, but step 3 offers **"Generate a new key"** instead of "Enter the existing key" when the scale reports factory and the node advertises `provision`. A node without the capability keeps today's dead-end copy unchanged.
 
-2. **Association key fold gains a generate action.** `associationForm` renders the `key_source` label (`missing` / `firmware` / `stored` / …) and, over HTTPS, the existing-key input with **Save to ESP32** (`save-association`). For a factory scale on a provisioning node it adds a **Generate new key** button with an explicit confirmation checkbox (the `lab-confirm` / `learn-confirm` pattern) and a clear warning that it writes a brand-new secret and must never be used on an activated scale. This action is simpler than key entry: it needs no HTTPS / SubtleCrypto (`canSealKey`) gate, because nothing secret passes through the browser — the key is generated on the ESP32, sealed there, and never displayed or returned.
+2. **Association key fold gains a generate action.** `associationForm` renders the `key_source` label (`missing` / `firmware` / `stored` / …) and, over HTTPS, the existing-key input with **Save to ESP32** (`save-association`). For a factory scale on a provisioning node it adds a **Generate new key** button with an explicit confirmation checkbox (the `lab-confirm` / `learn-confirm` pattern) and a warning that it writes a brand-new secret and must never be used on an activated scale. It reuses the key-entry path rather than the text box: the panel mints 32 random printable bytes with `getRandomValues`, offers them once as a backup (see *Recovery*), then sends them through the same RSA-OAEP → `key_save` flow as a typed key. It therefore keeps the same HTTPS / SubtleCrypto (`canSealKey`) requirement, because the minted key does pass through the browser and HA in transit — the same exposure as entering an existing key today.
 
 3. **Bluetooth pairing fold drives the write.** Provisioning reuses the pairing UX: a `dev-provision` action parallel to `dev-pair`, the same `dev-stop_pair` cancel, and the same 90-second window and state labels. Whether the factory setup-window write raises a BLE passkey request is an open question; if it does, the existing `dev-pin` PIN entry is reused as-is, and if it does not, the flow simply skips the `pin` state, which the panel already tolerates. On `paired`, `key_source` flips to `stored` and (pending the installed-state question) `installation` flips to `installed`, so the guided wizard advances into the normal step 4/5 reading check with no special casing.
 
 After provisioning, every later connection is an ordinary authenticated weigh-in against the now-stored key — there is no second provisioning path at runtime.
+
+#### Recovery and ESP replacement
+
+Because HA mints the key and keeps an encrypted backup, a provisioned scale is not hostage to one proxy. Replacing a dead or swapped ESP is the managed-key flow, not a re-provision:
+
+1. Flash the replacement node. Reusing the same node API key lets an existing backup's wrapping match directly; any key works too, since the backup is restored through `key_save`, which re-seals under the new node's KEK regardless.
+2. Restore the backed-up key into the new node via the existing **Save to ESP32** (`key_save`) path — `key_source` becomes `stored`.
+3. Re-establish the BLE bond with ordinary **Pair scale**. The bond is always per-ESP; the scale is already installed, so this is normal pairing, not provisioning.
+
+No factory reset and no second 308 write are involved. This is the reason the key is minted in HA rather than on the proxy: the earlier "never leaves the ESP" stance made a lost proxy mean a lost key and a destructive re-provision, which is stricter than the rest of the system already is — HA handles the key in transit today and the wrapping KEK is compiled into firmware. The backup is held with the node link, excluded from ordinary manager exports (as the credential already is), and restorable only by an admin over the same encrypted path as first entry.
 
 #### Setup form and onboarding (`panel.js` setup page, `onboarding.py` / `wizard.py`)
 
@@ -202,8 +209,8 @@ Carried from the theoretical section, plus design-level unknowns:
 
 1. The exact trigger that puts a factory unit into the open setup window (boot-unprovisioned, internal event, or console `device_setup listen`) — the proxy cannot force it remotely.
 2. Whether a 273 `REASON` exchange is required around the 308 write, or the flow is 308 → 275 directly.
-3. Whether `SETUP_OK` / the installed-state flip is required before the key persists and before later normal sync works.
+3. Whether `SETUP_OK` / the installed-state flip is required before the scale keeps the written secret and accepts later normal sync.
 4. The precise 298/2344 hello contents for the setup session versus normal sync.
-5. Whether to read the key back with field 309 before persisting, to verify the write rather than trusting the 308 acknowledgement.
+5. Whether to read the key back with field 309 to confirm the scale accepted the write, rather than trusting the 308 acknowledgement.
 
 Until these are answered on hardware, `provision_key` stays experimental, hard-gated on factory / `association_required` state and explicit confirmation, and absent from ordinary nodes.
