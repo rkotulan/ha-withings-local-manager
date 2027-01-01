@@ -1,5 +1,6 @@
 """Opt-in transfer of existing ESPHome sensors. Never edit HA storage files."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -54,21 +55,29 @@ async def apply_plan(hass, entry, bridge):
         return
     importing = plan["direction"] == "import"
     reg = er.async_get(hass)
-    if (
-        plan["manager"] == entry.entry_id
-        and bool(bridge.data.get("native_sensors")) == importing
-        and all(
-            (item := reg.async_get(r["entity"])) is not None
-            and item.id == r["uuid"]
+    # The plan may remain in /config. A successful transfer must survive
+    # later entity renames and deletions. Still retry a registry rollback.
+    fingerprint = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    was_applied = bridge.data.get("completed_transfer") == fingerprint
+
+    def already_moved(row):
+        item = reg.async_get(row["uuid"])
+        if item is None:
+            return was_applied
+        return (
+            item.id == row["uuid"]
             and item.config_entry_id == (entry.entry_id if importing else plan["source"])
             and item.platform == (DOMAIN if importing else "esphome")
             and item.unique_id == (
-                r["profile"] + "_" + r["field"] if importing else r["unique"]
+                row["profile"] + "_" + row["field"] if importing else row["unique"]
             )
-            for r in plan["entities"]
         )
+
+    if (
+        plan["manager"] == entry.entry_id
+        and bool(bridge.data.get("native_sensors")) == importing
+        and all(already_moved(row) for row in plan["entities"])
     ):
-        # A completed plan must not block later profile changes on restart.
         return
     weights = await hass.async_add_executor_job(
         bindings, directory / f"{DOMAIN}_history.json"
@@ -100,7 +109,7 @@ async def apply_plan(hass, entry, bridge):
             "measurement": state_class == "measurement",
         }
 
-    updated = dict(bridge.data)
+    updated = dict(bridge.data, completed_transfer=fingerprint)
     if importing:
         updated.update(native_sensors=True, sensor_metadata=metadata,
                        scale_address=plan["address"], scale_identity=plan["identity"])

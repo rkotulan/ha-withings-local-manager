@@ -117,18 +117,28 @@ def complete_roster(runtime, doc):
                 all(type(u[k]) in (int, float) and u[k] > 0 for k in ("ht", "wt")), "roster")
     previous = {u["id"]: p for p, u in zip(
         data["base"]["profiles"], data["base"]["users"], strict=True)}
+    detection = runtime["history"].detection
+    readers = detection.extra()
     if doc.get("identity") or doc.get("address"):
         require(doc.get("identity", "").upper() == data["scale_identity"] and
                 doc.get("address", "").upper() == data["scale_address"], "wrong_scale")
     else:
         # Legacy exports without addresses need independent evidence for every ID.
-        require(set(previous) == {u["id"] for u in base["users"]}, "wrong_scale")
+        require(not readers and set(previous) == {u["id"] for u in base["users"]}, "wrong_scale")
+    # Detected users live outside the confirmed base. Their generated
+    # initials are local labels. Only the matching scale and device user ID
+    # identify them. Never split a many-to-one alias into different people.
+    require(len(readers) == len(detection.readers()), "roster")
+    for uid in readers:
+        require("first" not in detection.data["links"][str(uid)], "pending")
     for p, user in zip(base["profiles"], base["users"], strict=True):
         old = previous.pop(user["id"], None)
         if old:
             require(old["initials"] == user["sn"], "wrong_scale")
             p["id"] = old["id"]
-    require(not previous, "roster")
+        elif user["id"] in readers:
+            p["id"] = readers.pop(user["id"])["id"]
+    require(not previous and not readers, "roster")
     roster({"format": ROSTER, "base": base, "archive": archive})
     return base, archive
 

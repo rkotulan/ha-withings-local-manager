@@ -34,4 +34,6 @@
 
 - [x] **M38 na spravované váze**. Tři vážení přijata bez duplicit a bez opakování. Zachována historie, přiřazení a obrazovky. První převzetí bez zálohy zůstává samostatný test.
 - [x] **M39 – příprava v0.16.0**. Průvodce pro GitHub i místní zdroje, soulad verzí, dvojjazyčné návody a kontrola obsahu obou balíčků.
-- [ ] **M40 – ověření před vydáním**. Vyzkoušet čistou instalaci a aktualizaci z veřejné v0.15.0, obnovu zálohy a výpadek HA. Provést oponenturu, opravit nálezy a spustit kontroly na GitHubu. Po vytvoření tagu ověřit načtení komponent přímo z GitHubu.
+- [x] **M40 – místní ověření vydání**. Test ZIPů na HA Core 2026.12.3 pokrývá aktualizaci z veřejné v0.15.0 a obnovu do prázdného úložiště v režimu čtení i správy. Simulovaná proxy ověřuje chybu zápisu na disk, výpadek před potvrzením, opakování a pozdní tep. Firmware pro NodeMCU-32S byl sestaven bez nahrání do zařízení. [Postup testu](CONTRIBUTING.cs.md#ověření-aktualizace-z-v0150).
+- [x] **M40 – oponentura**. Regresní testy pokrývají opakované načtení dokončeného převodu po přejmenování či smazání entity, zachování ID při převzetí druhé váhy a časovou platnost pozdních výsledků hledání.
+- [ ] **Vydání v0.16.0**. Spustit kontroly na GitHubu. Po vytvoření tagu ověřit načtení komponent přímo z GitHubu. Ověřit čistou instalaci a aktualizaci přes Marketplace nebo HACS s fyzickou váhou.

@@ -11,18 +11,24 @@ class Discovery {
  public:
   bool listening(uint32_t now) {
     if (active_ && uint32_t(now - started_) >= 65000) {
-      active_ = full_ = false;
-      count_ = 0;
-      entries_ = {};
-    } else if (active_) {
-      for (size_t i = 0; i < count_;) {
-        if (uint32_t(now - entries_[i].last) < 65000) {
-          ++i;
-          continue;
-        }
-        entries_[i] = entries_[--count_];
-        entries_[count_] = {};
+      active_ = false;
+      // An overflow may have hidden a conflicting identity. Discard the
+      // incomplete set instead of making it selectable after the scan.
+      if (full_) {
+        full_ = false;
+        count_ = 0;
+        entries_ = {};
       }
+    }
+    // Stop listening on schedule, but let each observation expire by its
+    // own age so a late candidate can still be confirmed in the panel.
+    for (size_t i = 0; i < count_;) {
+      if (uint32_t(now - entries_[i].last) < 65000) {
+        ++i;
+        continue;
+      }
+      entries_[i] = entries_[--count_];
+      entries_[count_] = {};
     }
     return active_;
   }

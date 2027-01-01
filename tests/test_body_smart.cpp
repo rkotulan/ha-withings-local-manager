@@ -900,6 +900,16 @@ int main(int argc, char** argv) {
       for (int i=1; i<=7; ++i) scan.observe(start+2000,i,"02:00:00:00:00:02",-65);
       assert(scan.snapshot(start+2000,false).find("1|full|")==0);
       assert(scan.snapshot(start+65000,false)=="1|ok" && !scan.listening(start+65000));
+      // A late observation must survive the end of the scan, including
+      // when the clock wraps. Do not collect any new rows after expiry.
+      esphome::withings_manager::Discovery late;
+      late.snapshot(start, true);
+      late.observe(start+59000,0x0200000000AFULL,"02:00:00:00:00:01",-55);
+      assert(!late.listening(start+65000));
+      late.observe(start+66000,0x0200000000BEULL,"02:00:00:00:00:02",-40);
+      assert(late.snapshot(start+70000,false)==
+             "1|ok|02:00:00:00:00:AF,02:00:00:00:00:01,-55,11");
+      assert(late.snapshot(start+124000,false)=="1|ok");
       control.device_info = [] { return "pending||12"; };
       control.bind_target = [](const std::string& a, const std::string& b) {
         return a=="02:00:00:00:00:AF" && b=="02:00:00:00:00:BE";

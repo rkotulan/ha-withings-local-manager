@@ -5,6 +5,7 @@
 - Set up a new ESP32 or add the scale to an existing encrypted Bluetooth proxy. Discover the scale from the proxy and supply addresses from Home Assistant.
 - Assign new scale users from a weigh-in. Manager keeps the original time, creates sensors and lets you edit profiles and screen order together. Dynamic member lists require no firmware rebuild when a person joins.
 - Recover late heart rate readings, keep queued records through interrupted transfers and distinguish missing measurements from Bluetooth errors.
+- Keep detected users’ local sensor IDs when importing a matching second-scale backup. Discovery results expire 65 seconds after each observation. Completed sensor transfers tolerate later entity renames.
 - **Experimental** features include two scales on one proxy, combined history, Android capture import and taking over an existing roster without a previous full backup. Takeover requires explicit permission and replaces every profile and screen. A missing person would be removed.
 
 **Upgrade from v0.15.0** — Drain both queues, save backups, update Manager first, restart HA and update both ESPHome components together. Keep the existing credentials, addresses and member mode. [Upgrade guide](README.md#upgrade-from-v0150)
@@ -16,6 +17,7 @@ An activated Body Smart WBS13 and its existing association key are required. The
 - Připoj váhu přes nový ESP32 nebo stávající šifrovanou Bluetooth proxy. Váhu vyhledáš přímo přes proxy a adresy jí předá Home Assistant.
 - Přiřaď nové uživatele podle vážení. Správce zachová původní čas, vytvoří senzory a umožní upravit profil i pořadí obrazovek na jednom místě. U dynamických profilů přidání osoby nevyžaduje nové sestavení firmwaru.
 - Správce doplní později přijatý tep a rozliší chybějící měření od chyby Bluetooth. Fronta uchová záznamy při přerušení přenosu.
+- Při importu odpovídající zálohy druhé váhy si nalezení uživatelé zachovají místní ID senzorů. Výsledek hledání platí 65 sekund od posledního zachycení váhy. Po dokončeném převodu lze senzory přejmenovat.
 - **Experimentální funkce** zahrnují dvě váhy na jedné proxy, společnou historii, import záznamu Androidu a převzetí správy bez předchozí úplné zálohy. Převzetí vyžaduje výslovné povolení a nahradí všechny profily i obrazovky. Chybějící osoba by byla odstraněna.
 
 **Aktualizace z v0.15.0** — Nech vyprázdnit obě fronty, ulož zálohy, aktualizuj správce, restartuj HA a aktualizuj obě komponenty ESPHome současně. Ponech přístupové údaje, adresy a režim profilů. [Postup aktualizace](README.cs.md#aktualizace-z-v0150)

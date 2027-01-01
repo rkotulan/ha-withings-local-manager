@@ -112,7 +112,9 @@ async def check_entity_transfer():
         item.config_entry_id, item.device_id = new_config_entry_id, new_device_id
 
     reg = Mock()
-    reg.async_get.side_effect = items.get
+    reg.async_get.side_effect = lambda key: items.get(key) or next(
+        (item for item in items.values() if item.id == key), None
+    )
     reg.async_get_entity_id.return_value = None
     reg.async_update_entity_platform.side_effect = move
     bridge = SimpleNamespace(
@@ -143,6 +145,14 @@ async def check_entity_transfer():
         bridge.data["pending"] = True
         await migration.apply_plan(hass, entry, bridge)
         bridge.commit.assert_awaited_once()
+        # A stale plan in /config must not block startup after a user rename
+        # or deletion, even when the roster has pending edits.
+        items["sensor.renamed"] = items.pop("sensor.old_weight")
+        await migration.apply_plan(hass, entry, bridge)
+        removed = items.pop("sensor.renamed")
+        await migration.apply_plan(hass, entry, bridge)
+        bridge.commit.assert_awaited_once()
+        items["sensor.old_weight"] = removed
         bridge.data["pending"] = None
         plan["direction"] = "restore"
         path.write_text(json.dumps(plan))
@@ -2196,7 +2206,20 @@ async def check_setup(client, base, diagnostics):
         await setup("manage_second", "wrong_scale", document=dict(document, identity=identity), **params)
         await setup("manage_second", "roster", document=dict(document, format="withings-local-mapping/1"), **params)
         await setup("manage_second", "invalid", document=document, **dict(params, confirmed=False))
-        assert await setup("manage_second", document=document, **params)
+        # Simulate the same local sensor + history originating from automatic
+        # detection. The backup has a different HA ID and real scale initials.
+        await second["bridge"].commit(dict(second["bridge"].data, base={"profiles": [], "users": []}))
+        detection = second["history"].detection
+        local = dict(base["profiles"][0], initials="TMP")
+        await detection.save({"identity": add["identity"], "since": 1700000000,
+                              "links": {"123": {"profile": local}}, "pending": {}, "ignored": []})
+        imported = dict(document, base=dict(document["base"], profiles=[
+            dict(base["profiles"][0], id="9" * 32)
+        ]))
+        await setup("manage_second", "wrong_scale", document=dict(imported, identity="", address=""), **params)
+        missing = dict(imported, base=dict(imported["base"], users=[dict(full_user, id=900)]))
+        await setup("manage_second", "roster", document=missing, **params)
+        assert await setup("manage_second", document=imported, **params)
         assert not managed
         await async_unload_entry(hass, None)
         await async_setup_entry(hass, None)
@@ -2206,6 +2229,11 @@ async def check_setup(client, base, diagnostics):
         assert (await second["bridge"].permissions())[2] == "profiles"
         assert managed and await setup("export", scale=add["identity"]) == document
         assert second["history"].data == other_history.data
+        assert second["history"].users()[123] == profile
+        after = []
+        await sensor.async_setup_entry(hass, Mock(), after.extend)
+        assert {s.unique_id for s in sensors} == {s.unique_id for s in after}
+        print("PASS M40 secondary detected user keeps sensor IDs and history after takeover")
         params["revision"] = second["state"]["revision"]
         node.available = True
         move = dict(new, node="lab", identity=add["identity"], revision=runtime["state"]["revision"])
