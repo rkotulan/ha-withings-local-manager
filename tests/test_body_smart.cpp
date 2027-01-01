@@ -48,7 +48,9 @@ struct Harness {
   Transaction job;
   Session s;
   unsigned published = 0;
-  Harness(bool pairing = false) { s.begin(mac, pairing); }
+  Harness(bool pairing = false, bool provision = false, const std::string& key = "") {
+    s.begin(mac, pairing, false, provision, key);
+  }
   Buffer take(uint16_t command) {
     Buffer b;
     b.swap(s.outgoing);
@@ -139,6 +141,40 @@ void transport_checks() {
   h.s.outgoing.back()^=1;
   assert(!permitted(h.s,control,false));
   std::puts("PASS M11 scale identity, pairing and final packet permissions");
+}
+void provisioning_checks() {
+  esphome::withings_manager::Control control;
+  control.allow_pairing = true;
+  const std::string key(32, 'k');
+  Harness h(true, true, key);
+  // The hello is the unchanged 257 frame and is permitted.
+  assert(permitted(h.s, control, true));
+  h.take(257);
+  // A factory identity drives the 308 secret write, not the pairing probe.
+  assert(h.rx(257, identity(1)) && h.s.step == Session::Step::PROVISION);
+  Buffer write = h.s.outgoing;
+  assert(write.size() == 42 && word(write.data() + 1) == 308 && word(write.data() + 5) == 310 &&
+         word(write.data() + 7) == 33 && write[9] == 32);
+  for (int i = 0; i < 32; ++i) assert(write[10 + i] == 'k');
+  assert(permitted(h.s, control, true));
+  h.take(308);
+  // Completion reuses setup (275) and leave (272).
+  assert(h.rx(308) && h.s.step == Session::Step::SETUP && permitted(h.s, control, true));
+  h.take(275);
+  assert(h.rx(275) && h.s.paired && h.s.step == Session::Step::LEAVE);
+  h.take(272);
+  assert(h.rx(272) && h.s.step == Session::Step::FINISHED);
+  // An installed scale is refused in provisioning mode: no 308 is emitted.
+  Harness installed(true, true, key);
+  installed.take(257);
+  assert(!installed.rx(257, identity(0)) && installed.s.outgoing.empty());
+  // The 308 frame needs the pairing permission even inside a provisioning session.
+  Harness gated(true, true, key);
+  gated.take(257);
+  assert(gated.rx(257, identity(1)) && gated.s.step == Session::Step::PROVISION);
+  control.allow_pairing = false;
+  assert(!permitted(gated.s, control, true));
+  std::puts("PASS own-key provisioning write, gated frame and setup completion");
 }
 void check_inspection(uint16_t command, const Buffer& reply, const std::string& result) {
   esphome::withings_manager::Control control;
@@ -956,6 +992,7 @@ int main(int argc, char** argv) {
   }
   test_history();
   transport_checks();
+  provisioning_checks();
   inspection_tests();
   reliability();
   const Buffer status{1, 21, 0, 7, 0, 3, 0, 0, 0, 1, 0};

@@ -146,6 +146,28 @@ int main() {
   assert(control.job.acknowledge(1292, {}));
   assert(control.job.status == "ack");
   std::puts("PASS permissions, pairing, cancellation, single-use PIN, timeout and fresh measurements");
+  {
+    // Own-key provisioning verb: inert until the node is built for it, refused
+    // on a known-installed scale, and advertised as a capability token.
+    Control prov;
+    prov.set_access(access);
+    unsigned provisions = 0, aborts = 0;
+    prov.abort_pair = [&] { ++aborts; };
+    assert(prov.dispatch(now, access, "provision", "", "") == "rejected");  // capability off
+    prov.enable_provisioning();
+    assert(prov.dispatch(now, access, "provision", "", "") == "rejected");  // no lambda
+    prov.provision = [&] { ++provisions; };
+    assert(prov.dispatch(now, "bad", "provision", "", "") == "denied");
+    prov.observed_scale(1311, true, false);
+    assert(prov.dispatch(now, access, "provision", "", "") == "rejected" && provisions == 0);
+    prov.observed_scale(1311, false, true);
+    assert(prov.dispatch(now, access, "provision", "", "") == "|idle|pairing" && provisions == 1);
+    assert(prov.dispatch(now, access, "provision", "", "") == "busy");
+    assert(prov.dispatch(now, access, "stop_pair", "", "") == "|idle|pair_cancelled" && aborts == 1);
+    prov.device_info = [] { return "02:00:00:00:00:01||101"; };
+    assert(prov.dispatch(now, access, "info", "", "") == "1|0.16.0|WBS13|0|02:00:00:00:00:01||101provision");
+    std::puts("PASS own-key provisioning verb gating and capability token");
+  }
   Control screens;
   screens.set_access(access);
   const std::string replacement(32, 'd');

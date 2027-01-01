@@ -158,6 +158,25 @@ void BodySmart::setup_session_() {
       state_("idle");
     }
   };
+  // Own-key provisioning reuses the pairing radio path (setup advertisement,
+  // per-ESP bond) but writes the already-stored key to a factory unit. The key
+  // is minted and backed up in HA, then delivered through key_save, so it must
+  // already be present here; the proxy never mints it.
+  manager_->provision = [this] {
+    auto* other = primary_ ? primary_ : second_.get();
+    if (!provision_enabled_ || (other && (other->request_ || other->open_)) || key_.empty() ||
+        !ready_() || paused_ || open_ || parent()->state() != esp32_ble_tracker::ClientState::IDLE) {
+      manager_->paired(false);
+      return;
+    }
+    provision_ = true;
+    request_ = true;
+    pair_time_ = millis();
+    connection_delay_ = ConnectionDelay{};
+    seen_ = false;
+    parent()->set_auto_connect(false);
+    state_("waiting for scale");
+  };
   state_(manager_->awaiting_target ? "waiting for HA" :
          !inspect_only_ && key_.empty() ? "key required" : "idle");
 }
@@ -246,6 +265,7 @@ void BodySmart::close_(const char* state, bool disconnect) {
   }
   connection_delay_.close(millis(), !request_ && !subscribed_ && std::strcmp(state, "notify error") == 0);
   request_ = false;
+  provision_ = false;
   pin_wait_ = false;
   manager_->clear_pin();
   parent()->set_auto_connect(false);
@@ -470,7 +490,8 @@ void BodySmart::pump_() {
     return;
   }
   if (session_.address.empty()) {
-    session_.begin(identity_.empty() ? parent()->address_str() : identity_, request_, inspect_only_);
+    session_.begin(identity_.empty() ? parent()->address_str() : identity_, request_, inspect_only_,
+                   provision_, provision_ ? key_ : std::string());
     manager_->transfers.progress("identify", 0, 0);
     state_("identifying scale");
   }
@@ -517,7 +538,8 @@ bool BodySmart::input_(const uint8_t* p, size_t n) {
         },
         [this](const Batch& batch) { return publish_(batch); });
     if (accepted) {
-      if (cmd == 257 && session_.device.matched && session_.step == Session::Step::REASON) {
+      if (cmd == 257 && session_.device.matched &&
+          (session_.step == Session::Step::REASON || session_.step == Session::Step::PROVISION)) {
         const auto& device = session_.device;
         manager_->observed_scale(device.firmware, device.installed, device.uninstalled);
       }

@@ -8,7 +8,7 @@ namespace esphome::body_smart {
 // the final fragment of a group, before dispatching its response.
 class Session {
  public:
-  enum class Step { PROBE, PROOF, REASON, COUNT, READ, WRITE, SYNC, SETUP, LEAVE, FINISHED };
+  enum class Step { PROBE, PROOF, PROVISION, REASON, COUNT, READ, WRITE, SYNC, SETUP, LEAVE, FINISHED };
   Step step = Step::PROBE;
   Batch batch;
   Identity device;
@@ -18,6 +18,8 @@ class Session {
   Buffer outgoing;
   Buffer expected;
   bool pairing = false;
+  bool provisioning = false;
+  std::string provision_key;
   bool inspecting = false;
   const char* inspection_result = nullptr;
   std::string address;
@@ -34,9 +36,12 @@ class Session {
     return "response timeout";
   }
 
-  void begin(const std::string& peer, bool pairing_requested, bool inspect_only = false) {
+  void begin(const std::string& peer, bool pairing_requested, bool inspect_only = false,
+             bool provision = false, const std::string& key = "") {
     *this = Session{};
     pairing = pairing_requested;
+    provisioning = provision;
+    provision_key = key;
     inspecting = inspect_only;
     address = peer;
     Buffer data;
@@ -107,6 +112,23 @@ class Session {
     }
     switch (step) {
       case Step::PROBE:
+        if (provisioning) {
+          // Factory/unactivated unit in its open setup window: write the
+          // already-stored key with WPP_CMD_ACCOUNT_SECRET_SET (308). No 296
+          // proof is exchanged inside the window. Never on an installed scale.
+          if (cmd != 257 || !device.parse(data, address) ||
+              device.firmware != ScaleModel::tested_firmware || !device.uninstalled ||
+              provision_key.size() != 32)
+            return false;
+          Buffer value;
+          value.push_back(32);
+          value.insert(value.end(), provision_key.begin(), provision_key.end());
+          Buffer body;
+          field(body, 310, value);
+          outgoing = message(308, body);
+          step = Step::PROVISION;
+          return true;
+        }
         if (cmd == 296 && !pairing) {
           if (data.size() != 39 || word(data.data()) != 290 || word(data.data() + 2) != 35 || data[4] != 17 ||
               data[22] != 16 || !same_address(data.data() + 5, address))
@@ -143,6 +165,14 @@ class Session {
         outgoing = message(273);
         return true;
       }
+      case Step::PROVISION:
+        // Best-guess completion pending factory hardware (protocol.md open
+        // questions): treat the 308 acknowledgement like pairing and drive the
+        // same setup completion (275) and leave (272).
+        if (cmd != 308 || !ok(data)) return false;
+        step = Step::SETUP;
+        outgoing = message(275);
+        return true;
       case Step::REASON: {
         bool found = false;
         uint16_t reason = 0;

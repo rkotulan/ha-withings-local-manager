@@ -25,6 +25,7 @@ class BodySmart : public Component, public ble_client::BLEClientNode, public esp
   void enable_key_update(const std::string& wrapping) { wrapping_ = wrapping; }
 #endif
   void enable_inspection() { inspect_only_ = true; }
+  void enable_provisioning() { provision_enabled_ = true; }
   void enable_managed_address() { managed_address_ = true; }
   void add_user(uint32_t id, uint32_t skip) { users_.push_back({id, skip}); }
   void set_clock(size_t i, text_sensor::TextSensor* s) { users_[i].clock = s; }
@@ -59,6 +60,7 @@ class BodySmart : public Component, public ble_client::BLEClientNode, public esp
   uint64_t configured_address_ = 0;
   std::string expected_, configured_mac_;
   bool inspect_only_ = false;
+  bool provision_enabled_ = false, provision_ = false;
   bool managed_address_ = false;
   uint32_t pause_started_ = 0, pause_duration_ = 0;
   int rssi_ = 0;

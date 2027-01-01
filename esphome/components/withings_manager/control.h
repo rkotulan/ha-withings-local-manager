@@ -21,12 +21,13 @@ class Control {
   void enable_history() { history_enabled = true; }
   void enable_learning() { learning_ = true; }
   void enable_takeover() { takeover_ = true; }
+  void enable_provisioning() { provisioning_allowed_ = true; }
   bool accepts_readings() const {
     if (managed_members) return history.managed();
     return !learning_ || history.sampling() || history.managed() || history.discovering();
   }
   bool allow_settings = false, allow_screens = false, allow_pairing = false;
-  std::function<void()> pair, abort_pair;
+  std::function<void()> pair, abort_pair, provision;
   std::function<bool()> reset_second;
   std::function<std::string()> device_info, key_status;
   std::function<std::string(const std::string&, const std::string&)> save_key;
@@ -154,7 +155,7 @@ class Control {
     }
     if (op == "info" && device_info)
       return std::string("1|0.16.0|") + WBS13::code + "|" + (history_enabled ? "1|" : "0|") + device_info() +
-             (learning_ ? "learn" : managed_members ? "managed" : "");
+             (learning_ ? "learn" : managed_members ? "managed" : provisioning_allowed_ ? "provision" : "");
     if (learning_ && !managed_writes_ && (op == "queue" || op == "profiles" || op == "screens")) return "rejected";
     if (learning_ && !managed_writes_ && history_enabled && op.compare(0, 6, "learn_") == 0) {
       tick(now);
@@ -215,6 +216,20 @@ class Control {
       waiting_ = false;
       submitted_ = true;
       pair_state_ = "verifying";
+    } else if (op == "provision") {
+      // Own-key provisioning: mint-in-HA key already delivered via key_save.
+      // Refuse a known-installed scale; the firmware additionally enforces the
+      // factory state and only writes inside the open setup window.
+      if (!provisioning_allowed_ || !provision || !abort_pair ||
+          std::string(installation_) == "installed")
+        return "rejected";
+      if (job.busy() || pairing_ || history.sampling()) return "busy";
+      pairing_ = true;
+      submitted_ = false;
+      started_ = now;
+      pair_state_ = "pairing";
+      clear_pin();
+      provision();
     } else if (op != "status" && op != "status_v2" && op != "status_v3" && op != "status_v4")
       return "rejected";
     auto reply = job.ticket + "|" + job.status + "|" + (waiting_ ? "pin" : pair_state_);
@@ -240,6 +255,7 @@ class Control {
   std::string inspection_address_;
   bool learning_ = false;
   bool takeover_ = false;
+  bool provisioning_allowed_ = false;
   bool managed_writes_ = false;
   int pin_ = -1;
   bool waiting_ = false, pairing_ = false, submitted_ = false;

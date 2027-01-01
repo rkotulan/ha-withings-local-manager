@@ -42,9 +42,17 @@ bool permitted(const Session& session, Control& manager, bool pairing) {
                     word(b.data()+30)==290 && word(b.data()+32)==35 && b[34]==17 && b[52]==16;
     case 271: return !pairing && b.size()==11 && word(b.data()+5)==276 && word(b.data()+7)==2 && b[9]<=1 && b[10]==0;
     case 272: case 273: case 277: return b.size()==5;
-    case 275: return pairing && manager.allow_pairing && session.pairing &&
-                     session.step==Session::Step::SETUP && session.device.installed &&
-                     session.device.matched && session.device.firmware==ScaleModel::tested_firmware && b.size()==5;
+    case 275: return manager.allow_pairing && session.step==Session::Step::SETUP &&
+                     session.device.matched && session.device.firmware==ScaleModel::tested_firmware && b.size()==5 &&
+                     ((pairing && session.pairing && session.device.installed) ||
+                      (session.provisioning && session.device.uninstalled));
+    // Own-key provisioning: write the stored key to a factory unit in its setup
+    // window. Hard-gated to provisioning sessions, a factory scale and one exact
+    // frame (field 310 = [32][key]); never on an installed scale.
+    case 308: return session.provisioning && manager.allow_pairing &&
+                     session.step==Session::Step::PROVISION && session.device.uninstalled &&
+                     session.device.matched && session.device.firmware==ScaleModel::tested_firmware &&
+                     b.size()==42 && word(b.data()+5)==310 && word(b.data()+7)==33 && b[9]==32;
     case 269: case 1292: {
       if (pairing || !session.authenticated || session.step!=Session::Step::WRITE ||
           !manager.job.sending()) return false;

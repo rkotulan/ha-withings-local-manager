@@ -72,6 +72,12 @@ FINAL_VALIDATE_SCHEMA = validate_key_transport
 def validate_members(config):
     if config["allow_takeover"] and not (config["learn_members"] and config["address_from_ha"]):
         raise cv.Invalid("allow_takeover requires learn_members and address_from_ha")
+    if config["provision_key"] and (
+        not config["allow_pairing"] or not config["allow_key_update"]
+        or "association_key" in config or config["inspect_only"]
+        or config["learn_members"] or config["managed_members"]
+    ):
+        raise cv.Invalid("provision_key requires allow_pairing and allow_key_update, without a compiled key, inspection, learning or managed members")
     if config["address_from_ha"] and (
         not config["allow_key_update"] or "association_key" in config
         or "device_address" in config or config["inspect_only"]
@@ -124,6 +130,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional("allow_takeover", default=False): cv.boolean,
             cv.Optional("managed_members", default=False): cv.boolean,
             cv.Optional("allow_key_update", default=False): cv.boolean,
+            cv.Optional("provision_key", default=False): cv.boolean,
             cv.Optional("association_key"): cv.All(
                 cv.string_strict, cv.Length(min=32, max=32)
             ),
@@ -178,6 +185,9 @@ async def to_code(config):
         cg.add((await cg.get_variable(config["manager_id"])).enable_takeover())
     if config["managed_members"]:
         cg.add((await cg.get_variable(config["manager_id"])).enable_managed_members())
+    if config["provision_key"]:
+        cg.add(var.enable_provisioning())
+        cg.add((await cg.get_variable(config["manager_id"])).enable_provisioning())
     if "status" in config:
         cg.add(var.set_status(await text_sensor.new_text_sensor(config["status"])))
     for i, member in enumerate(config.get("members", [])):

@@ -170,7 +170,7 @@ AAD binding still applies: the record is tied to `address` and `identity` (`wlm/
 A dedicated verb `provision` / `provision_start`, separate from `pair`, exactly as the `inspect_*` verbs are kept separate today, so a provisioning request can never fall through into ordinary pairing. It is accepted only when:
 
 - the node was compiled with `provision_key` (advertised to the panel, see below);
-- the most recent identity reply reported `installation` = `factory` (`observed_scale`, tag 300 = 1); an `installed` or `unknown` state is refused;
+- the most recent identity reply did not report `installation` = `installed`; a known-installed scale is refused, while `factory` and the initial `unknown` are allowed, because the firmware branch itself only writes to a scale that reports `uninstalled` (tag 300 = 1) and a first attempt has no observed state yet;
 - `allow_pairing` is on (`can_pair`) and no job, pairing or sampling is in flight;
 - the request carries an explicit confirmation, mirroring how `key_save` requires a deliberate admin action.
 
