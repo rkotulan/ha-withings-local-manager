@@ -16,6 +16,7 @@ from homeassistant.components import websocket_api
 
 from .const import DOMAIN
 from .model import Invalid, require
+from .scales import selected
 
 
 async def key_status(bridge):
@@ -129,6 +130,7 @@ async def transfer(hass, runtime, connection, msg):
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/association",
+        vol.Optional("scale"): str,
         vol.Required("action"): vol.In(("prepare", "save")),
         vol.Required("revision"): str,
         vol.Required("node"): str,
@@ -140,11 +142,11 @@ async def transfer(hass, runtime, connection, msg):
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_association(hass, connection, msg):
-    runtime = hass.data.get(DOMAIN)
+    runtime = selected(hass, msg)
     try:
         require(runtime, "offline")
         async with runtime["lock"]:
-            require(hass.data.get(DOMAIN) is runtime, "offline")
+            require(selected(hass, msg) is runtime, "offline")
             reply = await transfer(hass, runtime, connection, msg)
     except Invalid as err:
         connection.send_error(msg["id"], str(err), "Association key operation rejected")

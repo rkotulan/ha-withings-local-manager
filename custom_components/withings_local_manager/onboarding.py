@@ -12,13 +12,16 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 
 from .bridge import ADDRESS, Bridge, link_data, persist
-from .const import DOMAIN
+from .const import DOMAIN, SCALE_MODELS
 from .enrollment import enroll
 from .history import decode_diagnostics, identities
-from .model import Invalid, require, validate_profiles
+from .detection import active_profiles
+from .model import Invalid, require, snapshot, validate_profiles
+from .node_package import proxy_package
 from .records import projected
 from .roster import encode
-from .wizard import candidates, read_scale_status, validate_address, verify_reading
+from .scales import selected, suffix
+from .wizard import candidates, proxy_candidates, read_scale_status, validate_address, verify_reading
 
 ROSTER = "withings-local-roster/1"
 LOCAL = "withings-local-mapping/1"
@@ -36,11 +39,149 @@ def nearby_scales(hass):
     return None
 
 
+async def discover_proxy(hass, runtime, msg):
+    """Listen on exactly one encrypted node, including before binding a scale."""
+    node = msg.get("node", "")
+    require(NODE.fullmatch(node), "proxy")
+    bridge = runtime["bridge"]
+    if bridge:
+        require(node == bridge.data["node"] and "access" not in msg, "proxy")
+    else:
+        access = msg.get("access", "")
+        require(re.fullmatch(r"[a-f0-9]{64}", access), "proxy")
+        bridge = Bridge(hass, None, {"node": node, "access": access})
+    radio = bridge.primary or bridge
+    payload = await radio.call("nearby", "start" if msg.get("start") else "")
+    return proxy_candidates(node, payload)
+
+
+async def add_second(hass, runtime, msg):
+    """Only add a fresh, distinct observation from this installation's radio."""
+    primary = runtime["bridge"]
+    require(primary and not primary.primary and not runtime.get("second"), "disabled")
+    require(msg.get("revision") == runtime["state"]["revision"], "stale")
+    require(msg.get("confirmed") is True and "access" not in msg, "invalid")
+    require(not primary.data["pending"] and not primary.data.get("screens_unconfirmed"), "pending")
+    await primary.check_version()
+    require(primary.info and primary.info["identity"] and await primary.call("slots") == "2",
+            "incompatible")
+    address, identity = msg["address"].upper(), msg["identity"].upper()
+    validate_address(address, identity)
+    require(identity and not {address, identity}.intersection(
+        (primary.info["address"], primary.info["identity"])), "wrong_scale")
+    seen = await discover_proxy(hass, runtime, {"node": msg["node"]})
+    require(any(
+        d["address"] == address and d["identity"] == identity and not d.get("conflict")
+        for d in seen
+    ), "stale")
+    store = Store(hass, 1, DOMAIN + ".second.bridge", private=True, atomic_writes=True)
+    require(await store.async_load() is None, "stale")
+    data = {
+        "node": primary.data["node"], "secondary": True,
+        "base": {"profiles": [], "users": []}, "archive": {}, "pending": None,
+        "previous": None, "last": "seed", "local_only": True, "native_sensors": True,
+        "scale_address": address, "scale_identity": identity,
+    }
+    archived = await archived_link(hass, data).async_load()
+    if archived:
+        require(archived["scale_address"] == address and archived["scale_identity"] == identity,
+                "wrong_scale")
+        data = dict(archived, node=primary.data["node"])
+    bridge = Bridge(hass, store, data, primary=primary)
+    await probe(bridge, replacement=True)
+    await persist(store, data)
+    return identity
+
+
+def archived_link(hass, data):
+    return Store(hass, 1, DOMAIN + suffix(data) + ".detached", private=True, atomic_writes=True)
+
+
+def idle_link(runtime):
+    confirmed_base(runtime)
+    require(not runtime.get("retired") and not runtime["history"].closed, "offline")
+    require("first_sample" not in runtime["bridge"].data and
+            runtime.get("enrollment", {}).get("expires", 0) <= time.monotonic(), "pending")
+
+
+def complete_roster(runtime, doc):
+    """Keep local entity IDs when a full backup replaces learned mappings."""
+    data = runtime["bridge"].data
+    require(data.get("local_only") and doc.get("format") == ROSTER, "roster")
+    base, archive = roster(deepcopy(doc))
+    # A two-field mapping relabelled as a backup cannot restore device settings.
+    for u in [*base["users"], *(u for _, u in archive.values())]:
+        require({"id", "sn", "fn", "ht", "wt", "sx", "bd"} <= u.keys(), "roster")
+        require(isinstance(u["fn"], str) and u["fn"].strip() and
+                type(u["sx"]) is int and u["sx"] in (0, 1) and type(u["bd"]) is int and
+                all(type(u[k]) in (int, float) and u[k] > 0 for k in ("ht", "wt")), "roster")
+    previous = {u["id"]: p for p, u in zip(
+        data["base"]["profiles"], data["base"]["users"], strict=True)}
+    detection = runtime["history"].detection
+    readers = detection.extra()
+    if doc.get("identity") or doc.get("address"):
+        require(doc.get("identity", "").upper() == data["scale_identity"] and
+                doc.get("address", "").upper() == data["scale_address"], "wrong_scale")
+    else:
+        # Legacy exports without addresses need independent evidence for every ID.
+        require(not readers and set(previous) == {u["id"] for u in base["users"]}, "wrong_scale")
+    # Detected users live outside the confirmed base. Their generated
+    # initials are local labels. Only the matching scale and device user ID
+    # identify them. Never split a many-to-one alias into different people.
+    require(len(readers) == len(detection.readers()), "roster")
+    for uid in readers:
+        require("first" not in detection.data["links"][str(uid)], "pending")
+    for p, user in zip(base["profiles"], base["users"], strict=True):
+        old = previous.pop(user["id"], None)
+        if old:
+            require(old["initials"] == user["sn"], "wrong_scale")
+            p["id"] = old["id"]
+        elif user["id"] in readers:
+            p["id"] = readers.pop(user["id"])["id"]
+    require(not previous and not readers, "roster")
+    roster({"format": ROSTER, "base": base, "archive": archive})
+    return base, archive
+
+
+async def change_second(hass, runtime, msg):
+    bridge, state = runtime["bridge"], runtime["state"]
+    require(bridge and bridge.primary and msg.get("confirmed") is True, "invalid")
+    require(msg.get("revision") == state["revision"], "stale")
+    idle_link(runtime)
+    data = bridge.data
+    require(msg.get("identity") == data["scale_identity"] and
+            msg.get("address") == data["scale_address"], "wrong_scale")
+    await probe(bridge, replacement=True)
+    if msg["action"] == "unlink_second":
+        # Never erase credentials, pairing or the historical stores. The ESP
+        # checks queue and radio state again at the actual point of release.
+        await persist(archived_link(hass, data), data)
+        require(await bridge.call("unlink") == "ok", "busy_proxy")
+        await bridge.store.async_remove()
+        require(await bridge.store.async_load() is None, "storage")
+    else:
+        base, archive = complete_roster(runtime, msg["document"])
+        require(await bridge.call("rights") in ("profiles", "screens"), "disabled")
+        updated = deepcopy(state)
+        if updated["profiles"]:
+            snapshot(updated, "auto")
+        updated.update(profiles=base["profiles"], revision=uuid4().hex)
+        updated.pop("review_required", None)
+        updated.pop("prepared", None)
+        # Install the draft on reload. An interrupted save can be replayed.
+        await bridge.commit(dict(data, local_only=False, managed_roster=True,
+                                 base=base, archive=archive, import_state=updated))
+    bridge.detached = True
+    runtime["retired"] = runtime["history"].closed = True
+    runtime["history"].detection.update_notice(closing=True)
+    return True
+
+
 def latest_readings(history):
     if not history:
         return []
     latest = []
-    for p in history.bridge.data["base"]["profiles"]:
+    for p in active_profiles(history):
         rows, blocked = projected(history.data, p["id"])
         at = max((int(key) for key in rows if int(key) not in blocked), default=None)
         if at is not None:
@@ -63,6 +204,7 @@ def scan(hass, runtime):
     return {
         "nodes": sorted(nodes),
         "compatibility": bridge.compatibility if bridge else None,
+        "model": SCALE_MODELS.get((bridge.info or {}).get("model")) if bridge else None,
         "firmware": (bridge.info or {}).get("version") if bridge else None,
         "address": (
             bridge.data.get("scale_address") or (bridge.info or {}).get("address")
@@ -77,8 +219,12 @@ def scan(hass, runtime):
         "legacy_sensors": bool(runtime.get("history") and runtime["history"].legacy),
         "nearby": nearby,
         "linked": bridge.data["node"] if bridge else None,
+        "managed_second": bool(runtime.get("second") and
+                               runtime["second"]["bridge"].data.get("managed_roster")),
         "local_only": bool(bridge and bridge.data.get("local_only")),
+        "first_backup": bool(bridge and bridge.data.get("first_roster")),
         "mapped": [p["id"] for p in bridge.data["base"]["profiles"]] if bridge else [],
+        "readers": bool(runtime.get("history") and active_profiles(runtime["history"])),
         "verified": latest_readings(runtime.get("history")),
         "pending": bool(
             bridge
@@ -131,10 +277,12 @@ def template(
     flash=False,
     source="github",
     managed_key=False,
+    address_from_ha=False,
 ):
     """Generate an independent lab node. Keep all secrets in ESPHome."""
     require(NODE.fullmatch(node))
-    validate_address(address, identity)
+    if not address_from_ha or address or identity:
+        validate_address(address, identity)
     require(writes in ("none", "screens", "profiles") and source in ("github", "local"))
     text = Path(__file__).with_name("node.txt").read_text(encoding="utf-8")
     if source == "local":
@@ -144,6 +292,11 @@ def template(
             + text[text.index("    components: [") :]
         )
     text = text.replace("name: body-smart-lab", f'name: "{node}"')
+    if address_from_ha:
+        require(managed_key and base is not None, "invalid")
+        address = "00:00:00:00:00:00"
+        identity = ""
+        text = text.replace("  id: scale\n", "  id: scale\n  address_from_ha: true\n")
     text = text.replace("!secret scale_ble_address", '"' + address.upper() + '"')
     if base is None:
         require(not pairing and writes == "none" and not flash and not identity)
@@ -182,6 +335,9 @@ body_smart:
                 f"!secret {key}", f"!secret {node.replace('-', '_')}_{key}"
             )
         return text
+    if address_from_ha:
+        # A managed proxy receives its confirmed member map from HA.
+        return text.replace("  members:", "  managed_members: true")
     for i, user in enumerate(base["users"], 1):
         text += f"    - user_id: {user['id']}\n"
         # HA owns the entities. Internal sensors select fields for the ledger.
@@ -226,7 +382,7 @@ async def inspect_scale(hass, runtime, msg):
         require(known and node != data["node"] and address not in known, "wrong_scale")
     if action == "inspect_yaml":
         return await hass.async_add_executor_job(
-            template, None, address, False, "", "none", node, False, "local"
+            template, None, address, False, "", "none", node, False, "github"
         )
     require(re.fullmatch("[a-f0-9]{64}", msg.get("access", "")), "proxy")
     if action == "inspect_start":
@@ -266,7 +422,7 @@ def confirmed_base(runtime):
     return link["base"]
 
 
-async def probe(bridge, *, replacement=False):
+async def probe(bridge, *, replacement=False, current=False):
     status, pair, writes, _ = await bridge.permissions()
     require(
         status[1]
@@ -279,7 +435,9 @@ async def probe(bridge, *, replacement=False):
         require(info["history"], "disabled")
         if bridge.data.get("local_only"):
             require(not info["users"] and writes == "none", "incompatible")
-        else:
+        elif not bridge.primary and not current and not info.get("managed") and not (
+            bridge.data.get("managed_roster") and not info["users"]
+        ):
             require(
                 info["users"] == sorted(u["id"] for u in bridge.data["base"]["users"]),
                 "roster",
@@ -313,6 +471,14 @@ async def replacement(hass, runtime, msg, connection):
     """Only switch the HA binding. No BLE command, bond deletion or queue ACK."""
     old = runtime["bridge"]
     base = confirmed_base(runtime)
+    second = runtime.get("second")
+    if second:
+        idle_link(runtime)
+        idle_link(second)
+        peer = second["bridge"]
+        require(msg.get("identity") == peer.data["scale_identity"], "disabled")
+    else:
+        require(not msg.get("identity"), "stale")
     require(msg.get("revision") == runtime["state"]["revision"], "stale")
     node = msg.get("node", "")
     require(NODE.fullmatch(node) and node != old.data["node"], "proxy")
@@ -336,8 +502,24 @@ async def replacement(hass, runtime, msg, connection):
     summary.update(
         address=address, profiles=len(base["profiles"]), identity=other.info["identity"]
     )
+    if second:
+        require(await other.call("slots") == "2", "incompatible")
+        # The second bridge borrows node access from the primary. Do not copy
+        # the password into a second store or switch either live target here.
+        next_peer = Bridge(hass, peer.store, dict(deepcopy(peer.data), node=node), primary=other)
+        detail = await probe(next_peer, replacement=True)
+        detail.update(identity=peer.data["scale_identity"], address=peer.data["scale_address"],
+                      profiles=len(peer.data["base"]["profiles"]),
+                      revision=second["state"]["revision"])
+        summary["second"] = detail
+        candidate["shared_target"] = [detail["address"], detail["identity"]]
+        base = [base, peer.data["base"], peer.data.get("local_only")]
     if msg["action"] == "preview_proxy":
-        if old.data["node"] in scan(hass, runtime)["nodes"]:
+        if second:
+            require(old.data["node"] in scan(hass, runtime)["nodes"], "offline")
+            await probe(old, replacement=True, current=True)
+            await probe(peer, replacement=True)
+        elif old.data["node"] in scan(hass, runtime)["nodes"]:
             previous = await old.call("diagnostics")
             if previous is not None:
                 report = decode_diagnostics(previous)
@@ -380,6 +562,12 @@ async def replacement(hass, runtime, msg, connection):
     )
     await persist(backup, old.data)
     await old.commit(candidate)
+    if second:
+        peer.data["node"] = node
+        peer.preview = None
+        peer.info = next_peer.info
+        peer.compatibility = "compatible"
+        second["history"].routes = None
     old.preview = None
     old.info = other.info
     old.compatibility = "compatible"
@@ -428,8 +616,23 @@ async def connect(hass, runtime, msg):
         }
     else:
         base, archive = roster(doc)
+        if doc.get("identity") or doc.get("address"):
+            validate_address(doc["address"], doc["identity"])
+            require(not msg.get("address") or msg["address"].upper() == doc["address"].upper(),
+                    "wrong_scale")
+            require(not msg.get("identity") or msg["identity"].upper() == doc["identity"].upper(),
+                    "wrong_scale")
+            msg = dict(msg, address=doc["address"], identity=doc["identity"])
         data = link_data({"node": msg["node"], "access": msg["access"], "base": base})
         data["archive"] = archive
+        if doc.get("takeover") is True:
+            require(doc.get("identity") and doc.get("address") and all(
+                {"id", "sn", "fn", "ht", "wt", "sx", "bd"} <= u.keys()
+                for u in base["users"]), "roster")
+            data.update(managed_roster=True, native_sensors=True)
+        if msg.get("address"):
+            data["scale_address"] = msg["address"].upper()
+            data["scale_identity"] = msg.get("identity", "").upper()
     store = Store(hass, 1, DOMAIN + ".bridge", private=True, atomic_writes=True)
     require(await store.async_load() is None, "stale")
     bridge = Bridge(hass, store, data)
@@ -455,13 +658,20 @@ async def connect(hass, runtime, msg):
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/setup",
+        vol.Optional("scale"): str,
+        vol.Optional("include_slots"): bool,
         vol.Required("action"): vol.In(
             (
                 "scan",
                 "discover",
+                "discover_proxy",
+                "add_second",
+                "manage_second",
+                "unlink_second",
                 "verify_start",
                 "verify_read",
                 "export",
+                "export_first",
                 "connect",
                 "yaml",
                 "preview_proxy",
@@ -479,6 +689,7 @@ async def connect(hass, runtime, msg):
             )
         ),
         vol.Optional("revision"): str,
+        vol.Optional("start"): bool,
         vol.Optional("node"): str,
         vol.Optional("access"): str,
         vol.Optional("pin"): str,
@@ -489,6 +700,9 @@ async def connect(hass, runtime, msg):
         vol.Optional("source"): vol.In(("github", "local")),
         vol.Optional("flash"): bool,
         vol.Optional("managed_key"): bool,
+        vol.Optional("address_from_ha"): bool,
+        vol.Optional("shared_proxy"): bool,
+        vol.Optional("allow_takeover"): bool,
         vol.Optional("token"): str,
         vol.Optional("target"): str,
         vol.Optional("disconnected"): bool,
@@ -500,12 +714,18 @@ async def connect(hass, runtime, msg):
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_setup(hass, connection, msg):
-    runtime = hass.data.get(DOMAIN)
+    runtime = selected(hass, msg)
     try:
         require(runtime, "offline")
         async with runtime["lock"]:
-            require(hass.data.get(DOMAIN) is runtime, "offline")
+            require(selected(hass, msg) is runtime, "offline")
             action = msg["action"]
+            if "scale" in msg:
+                require(action in (
+                    "scan", "discover_proxy", "discover", "verify_start", "verify_read",
+                    "learn_start", "learn_read", "learn_confirm", "learn_stop", "export", "export_first",
+                    "manage_second", "unlink_second",
+                ), "disabled")
             if action == "scan":
                 if runtime["bridge"]:
                     try:
@@ -516,8 +736,23 @@ async def ws_setup(hass, connection, msg):
                         pass
                 result = scan(hass, runtime)
                 result["scale"] = await read_scale_status(runtime["bridge"])
+                bridge = runtime["bridge"]
+                if (msg.get("include_slots") and bridge and not bridge.primary
+                        and not runtime.get("second") and bridge.info and bridge.info["identity"]):
+                    try:
+                        result["can_add_second"] = await bridge.call("slots") == "2"
+                    except Invalid:
+                        result["can_add_second"] = False
+            elif action == "add_second":
+                result = await add_second(hass, runtime, msg)
+            elif action in ("manage_second", "unlink_second"):
+                require("scale" in msg and runtime["history"], "disabled")
+                async with runtime["history"].lock:
+                    result = await change_second(hass, runtime, msg)
             elif action == "discover":
                 result = nearby_scales(hass)
+            elif action == "discover_proxy":
+                result = await discover_proxy(hass, runtime, msg)
             elif action in ("verify_start", "verify_read"):
                 history = runtime["history"]
                 require(history and not history.closed, "offline")
@@ -546,13 +781,26 @@ async def ws_setup(hass, connection, msg):
                     "none",
                     msg["node"],
                     False,
-                    msg.get("source", "local"),
+                    msg.get("source", "github"),
                     msg.get("managed_key", False),
+                    msg.get("address_from_ha", False),
                 )
+                if msg.get("allow_takeover"):
+                    require(msg.get("address_from_ha") and msg.get("managed_key"), "invalid")
+                    result = result.replace("  learn_members: true", "  learn_members: true\n  allow_takeover: true")
+                if msg.get("shared_proxy"):
+                    result = proxy_package(result)
             elif action.startswith("learn_"):
                 require(runtime["history"], "offline")
                 async with runtime["history"].lock:
                     result = await enroll(runtime, msg, connection)
+            elif action == "export_first":
+                require(runtime["bridge"], "offline")
+                data = runtime["bridge"].data
+                require(data.get("first_roster") and not data.get("local_only"), "disabled")
+                result = dict(format=ROSTER, base=data["first_roster"], archive={},
+                              address=data["scale_address"], identity=data["scale_identity"], takeover=True)
+                roster(result)
             elif action == "export":
                 require(runtime["bridge"], "offline")
                 data = runtime["bridge"].data
@@ -574,6 +822,10 @@ async def ws_setup(hass, connection, msg):
                         address=data["scale_address"],
                         identity=data["scale_identity"],
                     )
+                elif data.get("scale_identity") and data.get("scale_address"):
+                    result.update(address=data["scale_address"], identity=data["scale_identity"])
+                    if data.get("managed_roster") and not data.get("secondary"):
+                        result["takeover"] = True
                 roster(result)
             elif action == "yaml":
                 require(
@@ -600,15 +852,20 @@ async def ws_setup(hass, connection, msg):
                     msg.get("flash", False),
                     msg.get("source", "github"),
                     msg.get("managed_key", False),
+                    msg.get("address_from_ha", False),
                 )
             elif action in ("preview_proxy", "replace_proxy"):
                 require(runtime["history"], "offline")
                 async with runtime["history"].lock:
-                    result = await replacement(hass, runtime, msg, connection)
+                    if second := runtime.get("second"):
+                        async with second["lock"], second["history"].lock:
+                            result = await replacement(hass, runtime, msg, connection)
+                    else:
+                        result = await replacement(hass, runtime, msg, connection)
             else:
                 await connect(hass, runtime, msg)
                 result = True
-        if action in ("connect", "replace_proxy") and runtime["entry"] is not None:
+        if action in ("connect", "replace_proxy", "add_second", "manage_second", "unlink_second") and runtime["entry"] is not None:
             require(
                 await hass.config_entries.async_reload(runtime["entry"].entry_id),
                 "offline",

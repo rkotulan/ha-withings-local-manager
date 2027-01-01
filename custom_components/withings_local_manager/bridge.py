@@ -11,7 +11,7 @@ from uuid import uuid4
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN
+from .const import DOMAIN, SCALE_MODELS
 from .model import Invalid, require, validate_profiles
 from .roster import build, encode, summary
 
@@ -25,7 +25,7 @@ def decode_info(value):
     require(len(parts) == 7, "incompatible")
     protocol, version, model, history, address, identity, ids = parts
     require(
-        protocol == "1" and model == "WBS13" and history in ("0", "1"), "incompatible"
+        protocol == "1" and model in SCALE_MODELS and history in ("0", "1"), "incompatible"
     )
     require(
         re.fullmatch(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}", version), "incompatible"
@@ -34,7 +34,7 @@ def decode_info(value):
         ADDRESS.fullmatch(address) and (not identity or ADDRESS.fullmatch(identity)),
         "incompatible",
     )
-    users = [] if ids == "learn" and history == "1" else ids.split(",")
+    users = [] if ids in ("learn", "managed") and history == "1" else ids.split(",")
     require(
         len(users) <= 8
         and all(
@@ -45,6 +45,8 @@ def decode_info(value):
     require(len(set(users)) == len(users), "incompatible")
     return {
         "version": version,
+        "model": model,
+        "managed": ids == "managed",
         "address": address.upper(),
         "identity": identity.upper(),
         "users": sorted(map(int, users)),
@@ -115,12 +117,15 @@ async def initialize(hass, store, state):
 
 
 class Bridge:
-    def __init__(self, hass, store, data):
+    def __init__(self, hass, store, data, *, primary=None):
+        self.primary = primary
         self.hass = hass
         self.store = store
         self.data = data
         self.preview = None
         self.changed = None
+        self.unlisted_users = None
+        self.adoption = None
         self.info = None
         self.compatibility = "unknown"
 
@@ -155,10 +160,15 @@ class Bridge:
         # Use the already connected, encrypted ESPHome client. Never put personal
         # settings or the display PIN in service events, entity states or traces.
         try:
+            require(not getattr(self, "detached", False), "offline")
             client, service, _ = self.encrypted_peer()
+            operation = op
+            if self.data.get("secondary"):
+                require(self.primary and self.primary.data["node"] == self.data["node"], "proxy")
+                operation = f"2/{self.data['scale_address']}/{self.data['scale_identity']}/{op}"
             args = {
-                "access_code": self.data["access"],
-                "operation": op,
+                "access_code": (self.primary or self).data["access"],
+                "operation": operation,
                 "ticket": ticket,
                 "payload_hex": payload,
             }
@@ -171,11 +181,19 @@ class Bridge:
             if op in (
                 "history",
                 "history_ack",
+                "discover_users",
+                "discover_ack",
                 "diagnostics",
                 "scale_status",
                 "key_status",
                 "key_save",
                 "history_members",
+                "bind_target",
+                "nearby",
+                "slots",
+                "rights",
+                "manage",
+                "unlink",
                 "info",
                 "learn_start",
                 "learn_read",
@@ -213,9 +231,29 @@ class Bridge:
             require(not pinned and not self.data.get("local_only"), "incompatible")
             self.compatibility = "legacy"
             return
+        parts = payload.split("|")
+        waiting = len(parts) == 7 and parts[4:6] == ["pending", ""]
+        if waiting:
+            # Validate the node's mode and compiled roster before disclosing a target.
+            from .wizard import validate_address
+
+            require(pinned and "scale_identity" in self.data, "wrong_scale")
+            validate_address(pinned, self.data["scale_identity"])
+            parts[4:6] = [pinned, self.data["scale_identity"]]
+            payload = "|".join(parts)
         info = decode_info(payload)
-        learning = not info["users"]
-        require(learning == self.data.get("local_only", False), "incompatible")
+        learning = not info["users"] and not info["managed"]
+        if info["managed"]:
+            require(not self.primary and not self.data.get("local_only"), "incompatible")
+            require(pinned and "scale_identity" in self.data, "wrong_scale")
+            require(self.data["base"]["users"], "roster")
+        # A second target always uses dynamic IDs, even with a full roster.
+        promoted = learning and not self.primary and not self.data.get("local_only")
+        if promoted:
+            require(self.data.get("managed_roster") and pinned and info["identity"]
+                    and self.data["base"]["users"], "incompatible")
+        else:
+            require(learning == bool(self.primary or self.data.get("local_only")), "incompatible")
         # A later profile edit can move a compiled ID to the archive. A foreign
         # ID must never receive this household's routing table.
         known = {u["id"] for u in self.data["base"]["users"]}
@@ -227,12 +265,31 @@ class Bridge:
             or self.data["scale_identity"] == info["identity"],
             "wrong_scale",
         )
+        if waiting:
+            require(info["history"], "incompatible")
+            require(
+                await self.call("bind_target", pinned, info["identity"]) == "ok",
+                "wrong_scale",
+            )
+            # Do not release a queue or send settings until the actual target matches.
+            require(await self.call("info") == payload, "wrong_scale")
+        if self.primary and not self.data.get("local_only"):
+            require(self.data.get("managed_roster") and self.data["base"]["users"], "roster")
+            require(await self.call("manage") == "ok", "disabled")
+        if promoted:
+            require(await self.call("rights") == "profiles", "disabled")
         self.info = info
         self.compatibility = "compatible"
 
     async def permissions(self):
         await self.check_version()
         response = await self.call("status_v4")
+        if (response and response[4] == "none" and self.data.get("managed_roster")
+                and not self.primary and self.info and not self.info["managed"] and not self.info["users"]):
+            # The ESP forgets write activation on reboot. Restore only after
+            # routing has been established for the confirmed roster.
+            if await self.call("manage") == "ok":
+                response = await self.call("status_v4")
         require(not self.info or response is not None, "incompatible")
         self.profile_queue = response is not None
         if response is None:
@@ -247,10 +304,17 @@ class Bridge:
             and response[4] in ("none", "screens", "profiles"),
             "proxy",
         )
-        require(
-            not self.data.get("local_only") or response[4] == "none", "incompatible"
-        )
+        if self.data.get("local_only"):
+            # Even after a cancelled first transfer this is still a reader.
+            if response[4] != "none":
+                require(response[4] == "profiles" and await self.call("rights") == "profiles", "incompatible")
+            return response[:3], response[3] == "1", "none", durable
         return response[:3], response[3] == "1", response[4], durable
+
+    async def can_take_over(self):
+        return bool(self.profile_queue and self.info and self.info["identity"]
+                    and self.data.get("scale_identity") and not self.data.get("archive")
+                    and await self.call("rights") == "profiles")
 
     @property
     def scale_backup(self):
@@ -384,12 +448,20 @@ class Bridge:
             old = link["base"]
             link["previous"] = old
             link["base"] = pending["base"]
-            link["archive"].update(
-                {
-                    p["id"]: [p, u]
-                    for p, u in zip(old["profiles"], old["users"], strict=True)
-                }
-            )
+            if pending.get("initial"):
+                # The old mapping has no real user records or screen order.
+                link.update(local_only=False, managed_roster=True, previous=None)
+                link.pop("learned_ids", None)
+                link["awaiting_first_backup"] = True
+            else:
+                link["archive"].update(
+                    {
+                        p["id"]: [p, u]
+                        for p, u in zip(old["profiles"], old["users"], strict=True)
+                    }
+                )
+            if status == "ack" and link.pop("awaiting_first_backup", False):
+                link["first_roster"] = deepcopy(link["base"])
         link.update(pending=None, last=status)
         await self.commit(link)
         return status
@@ -397,7 +469,16 @@ class Bridge:
     async def profile_status(self, state):
         """Describe only the current draft. An old ACK cannot confirm new edits."""
         if self.data.get("local_only"):
-            return {"status": "local"}
+            if self.data["pending"]:
+                view = await self.handle(state, {"action": "status"})
+                if self.data.get("local_only"):
+                    return {"status": view["status"], "pending": bool(self.data["pending"]),
+                            "takeover": True, "writes": "none"}
+            else:
+                await self.check_version()
+                available = bool(self.info and self.info["identity"] and
+                                 await self.call("rights") == "profiles")
+                return {"status": "local", "takeover": available, "writes": "none"}
         view = await self.handle(state, {"action": "status"})
         pending = self.data["pending"]
         base = self.data["base"]["profiles"]
@@ -415,6 +496,7 @@ class Bridge:
         writes = view["writes"]
         ready = (
             self.profile_queue
+            and not (self.unlisted_users and self.unlisted_users())
             and writes != "none"
             and not self.data.get("screens_unconfirmed")
             and view["pair"] not in ("pin", "pairing", "verifying")
@@ -527,8 +609,11 @@ class Bridge:
         profiles = state["profiles"]
         if action != "status":
             require(message.get("revision") == state["revision"], "stale")
-        if self.data.get("local_only"):
-            require(action in ("status", "pair", "stop_pair", "pin"), "disabled")
+        initial = bool(self.data.get("local_only"))
+        if initial:
+            require(action in ("status", "pair", "stop_pair", "pin", "preview", "send", "cancel"), "disabled")
+            if action == "cancel":
+                require(pending and pending.get("initial"), "disabled")
         if action == "pin":
             pin = message.get("pin", "")
             require(re.fullmatch("[0-9]{6}", pin), "pin")
@@ -552,6 +637,13 @@ class Bridge:
                 "recovery",
             )
         result, can_pair, writes, durable = await self.permissions()
+        if initial and action in ("preview", "send"):
+            require(await self.can_take_over() and self.adoption, "disabled")
+            require(set(state.get("prepared", [])) == {p["id"] for p in profiles}, "incomplete")
+            require(await self.call("history") == "[]", "busy_proxy")
+            writes = "profiles"
+        elif initial and pending and pending.get("initial"):
+            writes = "profiles"
         pairing = result[2] in ("pin", "pairing", "verifying")
         if action in ("pin", "pair", "stop_pair"):
             require(can_pair, "disabled")
@@ -575,6 +667,14 @@ class Bridge:
                 result = await self.call("cancel", pending["ticket"])
         elif action == "send":
             require(not pairing and result[1] != "sending", "pending")
+            detected = self.adoption(preview["base"]["profiles"]) if self.adoption else {}
+            require(detected == preview["detected"], "stale")
+            if detected:
+                require(message.get("confirm_adoption") is True, "review")
+            require(initial == preview["initial"], "stale")
+            if initial:
+                require(detected and type(message.get("member_count")) is int
+                        and message["member_count"] == len(detected), "review")
             if preview["recovery"]:
                 require(
                     self.can_review_interrupted(result)
@@ -611,8 +711,12 @@ class Bridge:
             if preview["mode"] == "profiles":
                 # Persist the last known list before any service call. The
                 # panel can restore this as a draft without touching the scale.
-                link["profile_backup"] = deepcopy(link["base"]["profiles"])
-                link["profile_backup_at"] = datetime.now(UTC).isoformat()
+                if initial:
+                    link["pending"]["initial"] = True
+                    require(await self.call("manage") == "ok", "disabled")
+                else:
+                    link["profile_backup"] = deepcopy(link["base"]["profiles"])
+                    link["profile_backup_at"] = datetime.now(UTC).isoformat()
                 if preview["v4"]:
                     link["pending"]["roster"] = True
                     if preview["recovery"]:
@@ -664,7 +768,7 @@ class Bridge:
             "status": status,
             "ticket": (self.data["pending"] or {}).get("ticket", ""),
             "changes": changes,
-            "changed": incomplete or profiles != comparison["profiles"],
+            "changed": incomplete or profiles != comparison["profiles"] or bool(initial and action == "preview"),
             "screens_unconfirmed": incomplete,
             "recovery": recovery,
         }
@@ -680,17 +784,27 @@ class Bridge:
                 ),
                 "pending",
             )
+            detected = self.adoption(profiles) if self.adoption else {}
+            if detected:
+                require(writes == "profiles" and self.profile_queue, "disabled")
+                view["adopting"] = [p["initials"] for p in profiles if p["id"] in detected]
+                if initial:
+                    view["initial"] = True
             if recovery:
                 # Rebuilding would allocate new device IDs for added users.
                 mode, plan = "profiles", pending["base"]
+                assigned = {p["id"]: u["id"] for p, u in zip(
+                    plan["profiles"], plan["users"], strict=True)}
+                require(all(assigned.get(pid) == uid for pid, uid in detected.items()), "stale")
                 view["review_profiles"] = profiles
             else:
                 mode, plan = build(
-                    comparison,
+                    {"profiles": [], "users": []} if initial else comparison,
                     profiles,
                     self.hass.config.time_zone,
                     int(time.time()),
                     self.data["archive"],
+                    detected=detected,
                 )
             if mode == "same" and incomplete:
                 mode = "screens"
@@ -699,6 +813,8 @@ class Bridge:
             require(writes in ("profiles", mode), "disabled")
             token = uuid4().hex
             self.preview = {
+                "initial": initial,
+                "detected": detected,
                 "revision": state["revision"],
                 "removes": bool(changes["removed"]),
                 "recovery": recovery,

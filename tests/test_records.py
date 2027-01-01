@@ -16,7 +16,7 @@ pkg.__path__ = [
 ]
 sys.modules[pkg.__name__] = pkg
 from manager_records.model import Invalid
-from manager_records.records import FORMAT, move, projected, restore
+from manager_records.records import FORMAT, move, projected, pulse_status, restore
 
 
 class LedgerTests(unittest.TestCase):
@@ -26,6 +26,23 @@ class LedgerTests(unittest.TestCase):
         self.data = {"a": {"rows": {self.key: [72, 10] + [None] * 9}, "excluded": []}}
         self.people = {"a", "b"}
 
+    def test_pulse_is_an_observation_not_a_transfer_result(self):
+        row = self.data["a"]["rows"][self.key]
+        profile = {"id": "a", "screens": ["weight", "heart_rate"]}
+        link = {"base": {"profiles": [profile]}}
+        self.assertEqual(pulse_status(link, "a", row)["state"], "missing")
+        self.assertIsNone(pulse_status(link, "guest", row))
+        self.assertEqual(pulse_status(link, "b", row)["setting"], "unknown")
+        for flag in ("screens_unconfirmed", "local_only", "pending"):
+            self.assertEqual(pulse_status({**link, flag: True}, "a", row)["setting"], "unknown")
+        profile["screens"] = ["weight", "fat_mass"]
+        row[5] = 0
+        self.assertEqual(pulse_status(link, "a", row), {"state":"missing","setting":"off"})
+        profile["screens"].append("heart_rate")
+        self.assertEqual(pulse_status(link, "a", row), {"state":"missing","setting":"on"})
+        row[5] = 72
+        self.assertEqual(pulse_status(link, "a", row), {"state": "received", "bpm": 72})
+
     def test_move_masks_and_undo(self):
         changed = move(self.data, "a", self.at, "b", self.people)
         self.assertIn(self.at, projected(changed, "a")[1])
@@ -33,6 +50,21 @@ class LedgerTests(unittest.TestCase):
         undone = move(changed, "a", self.at, "", self.people)
         self.assertEqual(projected(undone, "a"), projected(self.data, "a"))
         self.assertFalse(projected(undone, "b")[0])
+
+    def test_pulse_archive(self):
+        wait = {"a": {"rows": {}, "excluded": [], "pulses": {self.key: 73}}}
+        archive = {"format": FORMAT, "data": wait}
+        restored, count = restore(self.data, archive, self.people)
+        self.assertEqual(count, 0)
+        self.assertEqual(restored["a"]["rows"][self.key][5], 73)
+        restored, count = restore(wait, {"format": FORMAT, "data": self.data}, self.people)
+        self.assertEqual(count, 1)
+        self.assertEqual(restored["a"]["rows"][self.key][5], 73)
+        self.assertNotIn("pulses", restored["a"])
+        for invalid in (False, 0, -1, "77", float("inf")):
+            wait["a"]["pulses"][self.key] = invalid
+            with self.assertRaises(Invalid):
+                restore({}, archive, self.people)
 
     def test_conflict_is_atomic(self):
         bad = deepcopy(self.data)

@@ -72,11 +72,13 @@ def initial():
 def check_state(state):
     require(
         isinstance(state, dict)
-        and state.keys() - {"review_required"} == {"profiles", "backups", "revision"}
+        and state.keys() - {"review_required", "prepared"} == {"profiles", "backups", "revision"}
         and state.get("review_required", True) is True
     )
     require(isinstance(state["revision"], str) and isinstance(state["backups"], list))
     validate_profiles(state["profiles"])
+    require(isinstance(state.get("prepared", []), list)
+            and all(pid in {p["id"] for p in state["profiles"]} for pid in state.get("prepared", [])))
     ids = set()
     for saved in state["backups"]:
         require(
@@ -113,7 +115,7 @@ def snapshot(state, kind):
     )
 
 
-def transition(current, request, *, scale_backup=None):
+def transition(current, request, *, scale_backup=None, readers=None):
     """Apply one revision-checked operation. Callers persist before publishing."""
     require(request.get("revision") == current["revision"], "stale")
     state = deepcopy(current)
@@ -144,6 +146,12 @@ def transition(current, request, *, scale_backup=None):
                 and doc["format"] == FORMAT
             )
             changed = validate_profiles(doc["profiles"])
+        elif action == "edit_reader":
+            pid = request.get("target")
+            require(readers and pid in readers and all(p["id"] != pid for p in profiles), "stale")
+            item = request.get("data")
+            require(isinstance(item, dict) and "id" not in item)
+            changed = validate_profiles([*profiles, dict(item, id=pid)])
         elif action == "add":
             item = request.get("data")
             require(isinstance(item, dict) and "id" not in item)
@@ -164,9 +172,20 @@ def transition(current, request, *, scale_backup=None):
                 validate_profiles(changed)
         else:
             raise Invalid("invalid")
-        if profiles == changed:
+        if request.get("prepare_member"):
+            require(action in ("edit", "edit_reader") and not request.get("sync"))
+            member = next(p for p in changed if p["id"] == request["target"])
+            require(member["birth_date"] and member["sex"] != "unspecified", "details")
+            if member["id"] not in state.setdefault("prepared", []):
+                state["prepared"].append(member["id"])
+        elif action in ("restore", "import"):
+            state.pop("prepared", None)
+        elif action in ("edit", "delete") and request["target"] in state.get("prepared", []):
+            state["prepared"].remove(request["target"])
+        if profiles == changed and state == current:
             return current
-        snapshot(state, "auto")
+        if profiles != changed:
+            snapshot(state, "auto")
         state["profiles"] = changed
         if action in ("delete", "restore", "import"):
             state["review_required"] = True

@@ -37,5 +37,12 @@ with sync_playwright() as pw:
         page.locator("main").screenshot(path=str(root / f"docs/profiles-{lang}.png"))
         page.locator("[data-cmd=edit]").first.click()
         page.locator("form").screenshot(path=str(root / f"docs/profile-{lang}.png"))
+        page.evaluate("""() => {
+          const e = document.querySelector("withings-local-manager");
+          e.data = {linked:false, profiles:[], backups:[], sync:{}};
+          e.shadowRoot.querySelector("main").innerHTML = e.firstForm({linked:false, nodes:[]}, true);
+        }""")
+        page.locator("#start-source").wait_for()
+        page.locator("main").screenshot(path=str(root / f"docs/setup-{lang}.png"))
         page.close()
     browser.close()

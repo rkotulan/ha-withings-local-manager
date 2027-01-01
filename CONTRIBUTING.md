@@ -32,9 +32,19 @@ We recommend protecting `main` in GitHub settings by requiring pull requests and
 
 To reproduce the packages locally, run `python tools/package.py packages` from the repository root. The script reads committed files from `HEAD`. The destination directory `packages` must not already exist.
 
+### Upgrade check from v0.15.0
+
+Use Python 3.14 with Home Assistant Core 2026.12.3. Save the [published Manager ZIP](https://github.com/rkotulan/ha-withings-local-manager/releases/download/v0.15.0/withings-local-manager-0.15.0.zip) beside the packages directory. The script verifies the old SHA-256 and runs code from both releases. Use only a trusted candidate built from the commit under review.
+
+```sh
+python tests/upgrade_smoke.py withings-local-manager-0.15.0.zip packages/withings-local-manager-0.16.0.zip
+```
+
+Each stage runs in a separate process with temporary HA storage and a simulated ESPHome service. Both read-only and managed installations cover stable sensor IDs, backup restoration, storage failure and a lost acknowledgement. Check Marketplace installation and physical weighing separately.
+
 ## Publish on GitHub
 
-- [ ] Create a `vX.Y.Z` tag on the verified `main` commit and push only that tag. For example, version `0.15.0` uses `v0.15.0`. A version mismatch fails the `package` job.
+- [ ] Create a `vX.Y.Z` tag on the verified `main` commit and push only that tag. For example, version `0.16.0` uses `v0.16.0`. A version mismatch fails the `package` job.
 - [ ] In **Actions → Checks**, select the tag run and check its commit SHA. After it passes, download `withings-local-<SHA>` and extract the outer artifact.
 - [ ] In the extracted directory run `sha256sum --check SHA256SUMS.txt`. In PowerShell, compare `Get-FileHash -Algorithm SHA256 -Path *.zip` with the corresponding entry in `SHA256SUMS.txt`.
 - [ ] In **Releases**, draft a release for the existing tag. Use the changelog entry for this version and attach `withings-local-manager-<version>.zip`, `body-smart-esphome-<version>.zip` and `SHA256SUMS.txt`. Keep both ZIPs intact. Verify that ESPHome can fetch the components from the new tag before publishing. Keep private firmware out of the release.

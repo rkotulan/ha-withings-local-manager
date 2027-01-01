@@ -44,7 +44,7 @@ bool permitted(const Session& session, Control& manager, bool pairing) {
     case 272: case 273: case 277: return b.size()==5;
     case 275: return pairing && manager.allow_pairing && session.pairing &&
                      session.step==Session::Step::SETUP && session.device.installed &&
-                     session.device.matched && session.device.firmware==1311 && b.size()==5;
+                     session.device.matched && session.device.firmware==ScaleModel::tested_firmware && b.size()==5;
     case 269: case 1292: {
       if (pairing || !session.authenticated || session.step!=Session::Step::WRITE ||
           !manager.job.sending()) return false;

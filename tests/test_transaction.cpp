@@ -70,7 +70,7 @@ int main() {
   assert(call("status_v2") == "|idle|idle|0|none");
   control.device_info=[](){return "02:00:00:00:00:01||123";};
   assert(control.dispatch(now,"bad","info","","")=="denied");
-  assert(call("info")=="1|0.15.0|WBS13|0|02:00:00:00:00:01||123");
+  assert(call("info")=="1|0.16.0|WBS13|0|02:00:00:00:00:01||123");
   assert(control.dispatch(now,"bad","scale_status","","")=="denied");
   assert(call("scale_status")=="rejected");
   control.bond_state=[]() { return -1; };
