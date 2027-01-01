@@ -22,7 +22,21 @@
 
 The `package` job waits for `tests`, `esphome`, `hacs`, `hassfest`. It builds the packages from the checked commit and verifies SHA-256 checksums. If a check fails, fix the cause on `develop` before proceeding. A local merge alone does not trigger GitHub Actions.
 
-We recommend protecting `main` in GitHub settings by requiring pull requests and passing checks, including `package`. The workflow alone does not block direct pushes.
+## Protected release branch
+
+The GitHub ruleset **Develop to main** requires a pull request and six passing checks on `main`. The [release-source check](.github/workflows/release-source.yml) verifies that the source is this repository's `develop` branch. The other five checks are `tests`, `esphome`, `hacs`, `hassfest` and `package`. Keep `main` as the public default branch. Work on `develop` or open feature pull requests into it.
+
+Use a merge commit for the release pull request. After merging, with a clean working tree, run the following to bring the merge commit back to `develop` before starting the next change.
+
+```sh
+git fetch origin
+git switch develop
+git merge --ff-only origin/develop
+git merge --ff-only origin/main
+git push origin develop
+```
+
+If the branches have diverged, merge `origin/main` into the updated `develop`, resolve conflicts and run the checks. Never force-push to synchronize them.
 
 ## Prepare a version
 
