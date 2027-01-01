@@ -531,6 +531,7 @@ class WithingsManager extends HTMLElement {
     ${this.keyOption("node-managed")}
     ${this.addressOption("node-address-ha")}
     <label><input id="enable-pair" type="checkbox">${t("Povolit ruční párování v HA", "Allow manual pairing in HA")}</label><br>
+    <label><input id="node-provision" type="checkbox">${t("Lokální klíč pro TOVÁRNÍ váhu (experimentální). Vyžaduje klíč v ESP32 a párování.", "Local key for a FACTORY scale (experimental). Requires ESP32 key storage and pairing.")}</label><br>
     <label><input id="flash" type="checkbox">${t("Uchovat čekající měření při restartu ESP32", "Keep queued readings across ESP32 restarts")}</label>
     <p class="hint">${t("Ukládá ID a měření do flash bez dodatečného šifrování.", "Stores IDs and readings in flash without additional encryption.")}</p>
     ${button("setup-yaml", t("Stáhnout YAML", "Download YAML"))}</details>`;
@@ -1428,7 +1429,9 @@ class WithingsManager extends HTMLElement {
   deviceGuide(dev) {
     const t = this.t.bind(this);
     if (dev.scale?.installation === "factory")
-      return `<section>${t("Váha je v továrním stavu. Nejdřív ji aktivuj u výrobce.", "Factory state detected. Activate the scale with the manufacturer first.")}</section>`;
+      return dev.provision
+        ? this.guide(3, t("Tovární váha. Vygeneruj nový klíč, ulož ho do ESP32 a pak ho zapiš do váhy tlačítkem u párování.", "Factory scale. Generate a new key, save it to ESP32, then write it to the scale from the pairing section."))
+        : `<section>${t("Váha je v továrním stavu. Nejdřív ji aktivuj u výrobce.", "Factory state detected. Activate the scale with the manufacturer first.")}</section>`;
     if (!["stored", "firmware"].includes(dev.key_source))
       return this.guide(3, t("Použij stávající klíč aktivované váhy. Uloží se do ESP32.", "Use the existing key of an activated scale. It will be stored on ESP32."));
     if (this.readyToWeigh) return this.weighStep(true);
@@ -1668,6 +1671,7 @@ class WithingsManager extends HTMLElement {
         address: get("ble-address").value.trim(),
         identity: get("scale-identity").value.trim(),
         pairing: get("enable-pair").checked,
+        ...(get("node-provision")?.checked ? { provision_key: true } : {}),
         ...(this.data.linked ? {} : { document: this.roster }),
       });
     if (request.action === "connect") {
@@ -2919,7 +2923,7 @@ class WithingsManager extends HTMLElement {
           : !active && !dev.ticket && dev.key_source !== "missing"
             ? button("dev-pair", t("Spárovat váhu", "Pair scale"))
             : ""
-    }${dev.can_pair && ["pairing", "pin"].includes(dev.pair) ? button("dev-stop_pair", t("Zrušit párování", "Cancel pairing")) : ""}`;
+    }${dev.provision && dev.key_source === "stored" && dev.can_pair && !active && dev.pair !== "pin" && !dev.ticket ? button("dev-provision", t("Zapsat klíč do váhy", "Write key to scale")) : ""}${dev.can_pair && ["pairing", "pin"].includes(dev.pair) ? button("dev-stop_pair", t("Zrušit párování", "Cancel pairing")) : ""}`;
     const guided = this.firstReader;
     const missingBond = guided && dev.scale?.bond === "missing" && ["stored", "firmware"].includes(dev.key_source);
     return `<div class="row"><h2>${esc(dev.node)}</h2>${refresh}</div>
@@ -2978,9 +2982,12 @@ class WithingsManager extends HTMLElement {
       const http = location.protocol === "http:";
       body = `${http ? this.httpWarning() : ""}
         <div id="key-entry" ${http ? "hidden" : ""}>
-        <p class="hint">${t("Zadej stávající klíč aktivované váhy. Změní se pouze klíč v ESP32. Správnost ověř novým vážením.", "Enter the existing key of an activated scale. Only the ESP32 will change. Verify with a new weigh-in.")}</p>
+        <p class="hint">${dev.provision
+          ? t("Tovární váha: vygeneruj nový klíč, zkopíruj si ho jako zálohu a ulož do ESP32. Nikdy na aktivované váze.", "Factory scale: generate a new key, copy it as your backup, then save it to ESP32. Never on an activated scale.")
+          : t("Zadej stávající klíč aktivované váhy. Změní se pouze klíč v ESP32. Správnost ověř novým vážením.", "Enter the existing key of an activated scale. Only the ESP32 will change. Verify with a new weigh-in.")}</p>
+        <p class="hint" id="key-backup" role="status" hidden>${t("Toto je jediná kopie klíče. Ulož si ji bezpečně — bez ní nepůjde vyměnit ESP bez nového párování.", "This is the only copy of the key. Store it safely — without it you cannot replace the ESP without re-pairing.")}</p>
         <label>${t("Asociační klíč váhy (32 znaků)", "Scale association key (32 characters)")}<input type="password" id="association" ${http ? "disabled" : ""} autocomplete="off" spellcheck="false" autocapitalize="off"></label>
-        <div class="end">${button("save-association", t("Uložit do ESP32", "Save to ESP32"), "", "primary")}</div></div>`;
+        <div class="end">${dev.provision ? button("generate-key", t("Vygenerovat nový klíč", "Generate new key")) : ""}${button("save-association", t("Uložit do ESP32", "Save to ESP32"), "", "primary")}</div></div>`;
     }
     return this.fold("scale-key", t("Asociační klíč", "Association key"),
       `<p class="hint" role="status">${esc(labels[source] || "")}</p>${body}`,
@@ -3085,9 +3092,32 @@ class WithingsManager extends HTMLElement {
       this.busy = this.deviceBusy = false;
     }
   }
+  generateKey() {
+    // Mint the key in the browser so it can be backed up by the admin before it
+    // is sealed and stored. Printable ASCII 33..126, matching the firmware.
+    const input = this.shadowRoot.getElementById("association");
+    if (!input || input.disabled || this.deviceBusy) return;
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    input.value = Array.from(bytes, (b) => String.fromCharCode(33 + (b % 94))).join("");
+    input.type = "text";
+    const note = this.shadowRoot.getElementById("key-backup");
+    if (note) note.hidden = false;
+    input.focus();
+  }
   deviceCommand(action) {
     if (this.deviceBusy) return;
     const t = this.t.bind(this);
+    if (
+      action === "provision" &&
+      !confirm(
+        t(
+          "Zapsat nově vygenerovaný klíč do TOVÁRNÍ váhy? Nikdy na aktivované váze.",
+          "Write the newly generated key to a FACTORY scale? Never on an activated scale.",
+        ),
+      )
+    )
+      return;
     if (
       action === "pair" &&
       !confirm(
@@ -3164,6 +3194,7 @@ class WithingsManager extends HTMLElement {
     if (cmd === "use-scale") return this.chooseScale(id);
     if (cmd.startsWith("verify-")) return this.verifyReading(cmd.slice(7));
     if (cmd === "save-association") return this.saveAssociation();
+    if (cmd === "generate-key") return this.generateKey();
     if (cmd === "secret-copy") return this.copySecrets();
     if (cmd === "card-yaml")
       return this.download(CARD, "body-composition-card", true);

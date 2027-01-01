@@ -278,6 +278,7 @@ def template(
     source="github",
     managed_key=False,
     address_from_ha=False,
+    provision_key=False,
 ):
     """Generate an independent lab node. Keep all secrets in ESPHome."""
     require(NODE.fullmatch(node))
@@ -322,6 +323,14 @@ body_smart:
         text = text.replace("allow_settings: false", "allow_settings: true")
     if pairing:
         text = text.replace("allow_pairing: false", "allow_pairing: true")
+    if provision_key:
+        # Own-key provisioning of a factory unit: minted in HA, delivered via
+        # key_save, written by the proxy. Needs managed key storage and pairing,
+        # a known address and real members; never the managed-roster path.
+        require(managed_key and pairing and not address_from_ha and base["users"], "invalid")
+        text = text.replace(
+            "  manager_id: wlm\n", "  manager_id: wlm\n  provision_key: true\n"
+        )
     if identity:
         require(ADDRESS.fullmatch(identity))
         text = text.replace(
@@ -701,6 +710,7 @@ async def connect(hass, runtime, msg):
         vol.Optional("flash"): bool,
         vol.Optional("managed_key"): bool,
         vol.Optional("address_from_ha"): bool,
+        vol.Optional("provision_key"): bool,
         vol.Optional("shared_proxy"): bool,
         vol.Optional("allow_takeover"): bool,
         vol.Optional("token"): str,
@@ -853,6 +863,7 @@ async def ws_setup(hass, connection, msg):
                     msg.get("source", "github"),
                     msg.get("managed_key", False),
                     msg.get("address_from_ha", False),
+                    msg.get("provision_key", False),
                 )
             elif action in ("preview_proxy", "replace_proxy"):
                 require(runtime["history"], "offline")
