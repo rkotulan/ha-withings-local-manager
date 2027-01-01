@@ -88,7 +88,7 @@ class Session {
     if (inspecting) {
       if (!pairing || step != Step::PROBE) return fail("unexpected inspection frame");
       if (cmd == 257 && device.parse(data, address, true)) {
-        inspection_result = device.firmware != 1311 ? "unsupported_fw" :
+        inspection_result = device.firmware != ScaleModel::tested_firmware ? "unsupported_fw" :
                             device.installed ? "installed" :
                             device.uninstalled ? "factory" : "unknown_state";
       } else {
@@ -118,7 +118,7 @@ class Session {
           step = Step::PROOF;
           return true;
         }
-        if (!pairing || cmd != 257 || !device.parse(data, address) || device.firmware != 1311 ||
+        if (!pairing || cmd != 257 || !device.parse(data, address) || device.firmware != ScaleModel::tested_firmware ||
             !device.installed)
           return false;
         step = Step::REASON;
@@ -157,7 +157,7 @@ class Session {
                     }) ||
             !found)
           return fail("invalid connection reason");
-        if (pairing && reason == 1 && device.installed && device.firmware == 1311) {
+        if (pairing && reason == 1 && device.installed && device.firmware == ScaleModel::tested_firmware) {
           step = Step::SETUP;
           outgoing = message(275);
           return true;
@@ -210,7 +210,7 @@ class Session {
           }
           const bool matched = publish(batch);
           if (failure) return false;
-          if (job.start(now, authenticated && device.installed && device.firmware == 1311, matched))
+          if (job.start(now, authenticated && device.installed && device.firmware == ScaleModel::tested_firmware, matched))
             send_setting(job);
           else
             finish_sync();

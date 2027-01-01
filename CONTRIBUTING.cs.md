@@ -32,9 +32,19 @@ Pro `main` doporučujeme v nastavení GitHubu vyžadovat pull request a úspěš
 
 Balíčky můžeš ověřit místně příkazem `python tools/package.py packages` z kořene repozitáře. Skript čte commit `HEAD`. Cílová složka `packages` ještě nesmí existovat.
 
+### Ověření aktualizace z v0.15.0
+
+Test vyžaduje Python 3.14 a Home Assistant Core 2026.12.3. Použij důvěryhodný [vydaný ZIP správce](https://github.com/rkotulan/ha-withings-local-manager/releases/download/v0.15.0/withings-local-manager-0.15.0.zip) a kandidáta vytvořeného z aktuálního commitu. Skript ověří SHA-256 starého ZIPu a spouští kód obou verzí. Nepoužívej neověřené archivy.
+
+```sh
+python tests/upgrade_smoke.py withings-local-manager-0.15.0.zip packages/withings-local-manager-0.16.0.zip
+```
+
+Každý krok běží v samostatném procesu s dočasným úložištěm HA. Test nahradí ESPHome simulovanou službou. Ověří režim čtení i správu, stabilitu ID senzorů, obnovu záloh, chybu zápisu na disk a opakování po ztrátě potvrzení. Instalaci přes Marketplace a měření na skutečné váze ověř samostatně.
+
 ## Vydání na GitHubu
 
-- [ ] Vytvoř tag `vX.Y.Z` na ověřeném commitu z `main` a odešli jen tento tag. Například verzi `0.15.0` odpovídá `v0.15.0`. Při neshodě verze úloha `package` selže.
+- [ ] Vytvoř tag `vX.Y.Z` na ověřeném commitu z `main` a odešli jen tento tag. Například verzi `0.16.0` odpovídá `v0.16.0`. Při neshodě verze úloha `package` selže.
 - [ ] V **Actions → Checks** vyber běh pro tag a ověř SHA commitu. Po úspěchu stáhni artefakt `withings-local-<SHA>` a rozbal vnější archiv.
 - [ ] V rozbalené složce spusť `sha256sum --check SHA256SUMS.txt`. V PowerShellu můžeš porovnat výstup `Get-FileHash -Algorithm SHA256 -Path *.zip` s odpovídajícím řádkem v `SHA256SUMS.txt`.
 - [ ] V **Releases** připrav vydání pro existující tag. Vlož poznámky k této verzi a přilož `withings-local-manager-<version>.zip`, `body-smart-esphome-<version>.zip` a `SHA256SUMS.txt`. Oba ZIPy ponech zabalené. Před zveřejněním ověř načtení komponent ESPHome z nového tagu. Soukromý firmware do vydání nepatří.

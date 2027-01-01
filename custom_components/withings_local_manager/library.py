@@ -6,17 +6,34 @@ from homeassistant.components import websocket_api
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN
+from .detection import active_profiles
 from .model import Invalid, require
-from .records import FORMAT, GUEST, move, restore
+from .records import FORMAT, GUEST, move, pulse_status, restore
+from .scales import instances, selected
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/profiles"})
 @websocket_api.async_response
 async def ws_profiles(hass, connection, msg):
-    history = hass.data.get(DOMAIN, {}).get("history")
     profiles = []
-    if history and connection.user:
-        for p in history.bridge.data["base"]["profiles"]:
+    root = hass.data.get(DOMAIN)
+    omitted = set()
+    if connection.user and root and (people := root.get("people")):
+        for pid, person in people.linked().items():
+            fields = {
+                k: v for k, v in people.sensors.get(pid, {}).items()
+                if connection.user.permissions.check_entity(v, POLICY_READ)
+            }
+            if "weight" in fields:
+                profiles.append({"name": person["fields"]["name"], **fields})
+                omitted.update(enumerate(person["profiles"]))
+    for index, runtime in enumerate(instances(root)):
+        history = runtime.get("history")
+        if not history or not connection.user:
+            continue
+        for p in active_profiles(history):
+            if (index, p["id"]) in omitted:
+                continue
             fields = history.sensors.get(p["id"], {}).copy()
             for entity, pid in history.legacy.items():
                 if pid == p["id"]:
@@ -27,13 +44,16 @@ async def ws_profiles(hass, connection, msg):
                 if connection.user.permissions.check_entity(v, POLICY_READ)
             }
             if "weight" in allowed:
-                profiles.append({"name": p["name"], **allowed})
+                name = p["name"]
+                if history.bridge.data.get("secondary"):
+                    name += " · " + ("Váha 2" if hass.config.language == "cs" else "Scale 2")
+                profiles.append({"name": name, **allowed})
     connection.send_result(msg["id"], profiles)
 
 
 def page(history, source, offset):
     link = history.bridge.data
-    active = {p["id"]: p["name"] for p in link["base"]["profiles"]}
+    active = {p["id"]: p["name"] for p in active_profiles(history)}
     names = {**{k: p["name"] for k, (p, _) in link["archive"].items()}, **active}
     member = history.data.get(source, {})
     keys = sorted(member.get("rows", {}), key=int, reverse=True)
@@ -42,6 +62,7 @@ def page(history, source, offset):
         {
             "at": int(k),
             "kg": member["rows"][k][0],
+            "pulse": pulse_status(link, source, member["rows"][k]),
             "excluded": int(k) in blocked,
             "to": member.get("moves", {}).get(k),
         }
@@ -63,6 +84,7 @@ def page(history, source, offset):
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/records",
+        vol.Optional("scale"): str,
         vol.Required("action"): vol.In(("list", "move", "export", "restore")),
         vol.Optional("source", default=GUEST): str,
         vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
@@ -76,7 +98,7 @@ def page(history, source, offset):
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_records(hass, connection, msg):
-    runtime = hass.data.get(DOMAIN)
+    runtime = selected(hass, msg)
     if not runtime or not runtime["history"]:
         connection.send_error(msg["id"], "offline", "Manager unavailable")
         return
@@ -86,9 +108,10 @@ async def ws_records(hass, connection, msg):
             require(not history.closed, "offline")
             action = msg["action"]
             if action == "export":
-                connection.send_result(
-                    msg["id"], {"format": FORMAT, "data": history.data}
-                )
+                archive = {"format": FORMAT, "data": history.data}
+                if history.bridge.data.get("secondary"):
+                    archive["scale"] = history.bridge.data["scale_identity"]
+                connection.send_result(msg["id"], archive)
                 return
             view = page(history, msg["source"], msg["offset"])
             if action != "list":
@@ -105,8 +128,11 @@ async def ws_records(hass, connection, msg):
                         view["active"],
                     )
                 else:
+                    doc = msg.get("document")
+                    require(isinstance(doc, dict) and doc.get("scale") == msg.get("scale"),
+                            "wrong_scale")
                     changed, count = restore(
-                        history.data, msg.get("document"), set(view["names"])
+                        history.data, doc, set(view["names"])
                     )
                 await history.save(changed)
                 view = page(history, msg["source"], msg["offset"])

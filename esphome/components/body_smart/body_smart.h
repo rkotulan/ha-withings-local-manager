@@ -2,6 +2,8 @@
 #pragma once
 #include "session.h"
 #include "retry.h"
+#include "radio.h"
+#include <memory>
 #include "esphome/components/ble_client/ble_client.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/text_sensor/text_sensor.h"
@@ -23,10 +25,25 @@ class BodySmart : public Component, public ble_client::BLEClientNode, public esp
   void enable_key_update(const std::string& wrapping) { wrapping_ = wrapping; }
 #endif
   void enable_inspection() { inspect_only_ = true; }
+  void enable_managed_address() { managed_address_ = true; }
   void add_user(uint32_t id, uint32_t skip) { users_.push_back({id, skip}); }
   void set_clock(size_t i, text_sensor::TextSensor* s) { users_[i].clock = s; }
   void set_metric(size_t i, size_t k, sensor::Sensor* s) { users_[i].metrics[k] = s; }
   void set_status(text_sensor::TextSensor* s) { status_ = s; }
+  // Optional local callbacks for installations with existing dashboard sensors.
+  std::function<void(const char*)> on_status;
+  std::function<void(uint32_t, uint32_t, int)> on_sync;
+  std::function<void(const Reading&, bool)> on_latest;
+  bool paused() const { return paused_; }
+  static std::string status_code(const char* state) {
+    std::string code(state);
+    for (char& c : code) {
+      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+      else if (c == ' ' || c == '-') c = '_';
+    }
+    return code;
+  }
+  bool pause_for(uint32_t duration_ms);
   void setup() override;
   void loop() override;
   bool parse_device(const esp32_ble_tracker::ESPBTDevice& device) override;
@@ -42,17 +59,31 @@ class BodySmart : public Component, public ble_client::BLEClientNode, public esp
   uint64_t configured_address_ = 0;
   std::string expected_, configured_mac_;
   bool inspect_only_ = false;
+  bool managed_address_ = false;
+  uint32_t pause_started_ = 0, pause_duration_ = 0;
+  int rssi_ = 0;
+  void load_key_();
   uint32_t last_sighting_ = 0;
   bool seen_ = false, paused_ = false;
   struct User {
     uint32_t id, skip;
-    uint32_t last = 0;
+    withings_manager::PublishedMetrics published{};
     text_sensor::TextSensor* clock = nullptr;
     std::array<sensor::Sensor*, METRICS.size()> metrics{};
   };
   std::vector<User> users_;
+  uint32_t latest_time_ = 0;
   text_sensor::TextSensor* status_ = nullptr;
-  withings_manager::Manager* manager_ = nullptr;
+  withings_manager::ScaleControl* manager_ = nullptr;
+  // Only the root is registered with ESPHome. The other session receives
+  // callbacks from this same BLE client exclusively while it owns the radio.
+  std::unique_ptr<withings_manager::ScaleControl> second_control_;
+  std::unique_ptr<BodySmart> second_;
+  BodySmart* primary_ = nullptr;
+  Radio radio_;
+  bool try_device_(const esp32_ble_tracker::ESPBTDevice&, uint32_t now);
+  void setup_session_();
+  void setup_second_();
   std::string key_, identity_;
 #ifdef USE_WLM_KEY_STORE
   std::string wrapping_;

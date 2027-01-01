@@ -24,9 +24,11 @@ jobs:
       - run: npm ci --ignore-scripts && npm run check
         working-directory: tools/http-key
       - run: node --check custom_components/withings_local_manager/panel.js
+      - run: node --check custom_components/withings_local_manager/android.js
       - run: python -m pip install playwright
       - run: python -m playwright install --with-deps chromium --only-shell
       - run: python tests/panel_smoke.py
+      - run: python tests/android_smoke.py
   esphome:
     runs-on: ubuntu-latest
     steps:

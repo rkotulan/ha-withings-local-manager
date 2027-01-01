@@ -51,6 +51,14 @@ MEMBER = cv.Schema(
 
 
 def validate_key_transport(config):
+    if config["address_from_ha"]:
+        clients = fv.full_config.get().get("ble_client", [])
+        if not any(
+            str(client["id"]) == str(config["ble_client_id"])
+            and str(client["mac_address"]) == "00:00:00:00:00:00"
+            and not client["auto_connect"] for client in clients
+        ):
+            raise cv.Invalid("address_from_ha needs an idle BLE client with a zero address")
     if config["allow_key_update"]:
         api = fv.full_config.get().get("api") or {}
         if not (api.get("encryption") or {}).get("key"):
@@ -62,7 +70,19 @@ FINAL_VALIDATE_SCHEMA = validate_key_transport
 
 
 def validate_members(config):
+    if config["allow_takeover"] and not (config["learn_members"] and config["address_from_ha"]):
+        raise cv.Invalid("allow_takeover requires learn_members and address_from_ha")
+    if config["address_from_ha"] and (
+        not config["allow_key_update"] or "association_key" in config
+        or "device_address" in config or config["inspect_only"]
+    ):
+        raise cv.Invalid("address_from_ha requires managed key storage and no static identity or key")
     has_key = "association_key" in config or config["allow_key_update"]
+    if config["managed_members"]:
+        if (not config["address_from_ha"] or not config["store_history"]
+                or config["learn_members"] or "members" in config):
+            raise cv.Invalid("managed_members needs address_from_ha and store_history without static or learning mode")
+        return config
     if config["learn_members"]:
         if (
             not has_key or "members" in config
@@ -98,8 +118,11 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional("store_history", default=False): cv.boolean,
             cv.Optional("persist_history", default=False): cv.boolean,
             cv.Optional("device_address"): cv.mac_address,
+            cv.Optional("address_from_ha", default=False): cv.boolean,
             cv.Optional("inspect_only", default=False): cv.boolean,
             cv.Optional("learn_members", default=False): cv.boolean,
+            cv.Optional("allow_takeover", default=False): cv.boolean,
+            cv.Optional("managed_members", default=False): cv.boolean,
             cv.Optional("allow_key_update", default=False): cv.boolean,
             cv.Optional("association_key"): cv.All(
                 cv.string_strict, cv.Length(min=32, max=32)
@@ -147,8 +170,14 @@ async def to_code(config):
         cg.add(var.enable_key_update(wrapping.hex()))
     if config["inspect_only"]:
         cg.add(var.enable_inspection())
+    if config["address_from_ha"]:
+        cg.add(var.enable_managed_address())
     if config["learn_members"]:
         cg.add((await cg.get_variable(config["manager_id"])).enable_learning())
+    if config["allow_takeover"]:
+        cg.add((await cg.get_variable(config["manager_id"])).enable_takeover())
+    if config["managed_members"]:
+        cg.add((await cg.get_variable(config["manager_id"])).enable_managed_members())
     if "status" in config:
         cg.add(var.set_status(await text_sensor.new_text_sensor(config["status"])))
     for i, member in enumerate(config.get("members", [])):

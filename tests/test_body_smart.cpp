@@ -3,6 +3,8 @@
 #include "../esphome/components/body_smart/retry.h"
 #include "../esphome/components/body_smart/transport.h"
 #include "../esphome/components/withings_manager/control.h"
+#include "../esphome/components/body_smart/target.h"
+#include "../esphome/components/body_smart/radio.h"
 #include "../esphome/components/withings_manager/history.h"
 #include "../esphome/components/withings_manager/diagnostics.h"
 #ifdef WLM_TEST_ARDUINOJSON
@@ -351,8 +353,29 @@ void replay() {
   assert(!check_roster(R"({"status":0,"body":{"sp":{"users":[{"id":42,"sn":"AB"},{"id":43,"sn":"AB"}]}}}\0)", {42, 43}, 2));
   assert(!check_roster(valid.substr(0, valid.size() - 2), {42}, 1));
   assert(!check_roster("{}\\0", {42}, 1));
-#endif
+  // Replay the real HA payload through the scoped second-scale API.
+  Control primary, secondary;
+  primary.set_access("test");
+  primary.allow_settings = true;
+  primary.attach_second(secondary);
+  secondary.job.check_profiles = check_roster;
+  secondary.bind_target = [](const std::string&, const std::string&){ return true; };
+  const std::string addr="02:00:00:00:00:02", internal="02:00:00:00:00:B2";
+  const auto route = "2/" + addr + "/" + internal + "/";
+  const auto verb = plan.compare(0,6,"01010d") == 0 ? "profiles" : "screens";
+  auto dispatch = [&](std::string op, std::string id="", std::string data="") {
+    return primary.dispatch(0, "test", route + op, id, data);
+  };
+  assert(dispatch("bind_target",addr,internal)=="ok");
+  const std::string ticket(32,'d');
+  assert(dispatch(verb,ticket,"|"+plan)=="rejected");
+  assert(dispatch("manage")=="ok");
+  assert(dispatch(verb,ticket,"|"+plan).find("queued")!=std::string::npos);
+  assert(secondary.job.busy() && !primary.job.busy());
+  h.job = std::move(secondary.job);
+#else
   assert(h.job.queue(std::string(32, 'c'), plan, 0));
+#endif
   h.fetch();
   unsigned users = 0, screens = 0;
   while (h.job.sending()) {
@@ -412,6 +435,63 @@ void test_history() {
   History q;
   struct User { uint32_t id, skip; std::array<bool, 11> metrics{}; };
   {
+    esphome::withings_manager::Control control;
+    control.enable_history();
+    control.enable_managed_members();
+    control.set_access("test");
+    control.device_info = [](){ return std::string("pending||"); };
+    assert(!control.accepts_readings());
+    assert(control.dispatch(0,"test","info","","") == "1|0.16.0|WBS13|1|pending||managed");
+    assert(control.dispatch(0,"test","history_members","","000000651") == "ok");
+    assert(control.accepts_readings());
+    auto detect = [&]() {return control.dispatch(0,"test","discover_users","","1700000000");};
+    assert(detect() == "[]");
+    Batch mixed;
+    mixed.done = true;
+    mixed.rows.emplace_back(101,1700000001).values[0] = 62;
+    mixed.rows.emplace_back(102,1700000002).values[5] = 75;
+    mixed.rows.emplace_back(103,1700000003).values[0] = 70;
+    assert(control.history.collect(mixed, std::vector<User>{}));
+    assert(detect() == "[[103,1700000003,70]]" && control.history.size() == 1);
+    assert(control.dispatch(0,"test","discover_ack","",detect()) == "ok");
+    assert(control.dispatch(0,"test","history_members","","000000651000000670") == "ok");
+    mixed.rows.back().values[1] = 9;
+    assert(control.history.collect(mixed, std::vector<User>{}));
+    assert(detect() == "[]" && control.history.size() == 2);
+    assert(control.history.page().find("[103,1700000003,70,null,") != std::string::npos);
+    std::puts("PASS M32 managed members, passive user, standalone pulse, confirmation and replay");
+    esphome::withings_manager::PublishedMetrics cursor;
+    Reading r(101, 1700000100);
+    r.values[0] = 70.3f;
+    std::vector<size_t> emitted;
+    auto publish = [&](size_t i, float){emitted.push_back(i);};
+    assert(cursor.update(r,true,publish) && emitted.size() == 11);
+    emitted.clear();
+    r.values[0] = NAN;
+    r.values[5] = 77;
+    assert(!cursor.update(r,true,publish) && emitted == std::vector<size_t>{5});
+    r.values[5] = 78;
+    r.values[1] = 14;
+    r.values[0] = 71;
+    assert(!cursor.update(r,true,publish) && emitted.size() == 1);
+    r.values[0] = 70.300003f;
+    assert(!cursor.update(r,true,publish) && emitted.back() == 1 && emitted.size() == 2);
+    assert(!cursor.update(r,true,publish) && emitted.size() == 2);
+    std::puts("PASS M31 managed member guard and static sensor corrections");
+  }
+  {
+    Batch pulse;
+    Buffer data;
+    field(data, 278, meta(101));
+    field(data, 279, {0, 0, 0, 70, 0, 1, 0, 0});
+    field(data, 279, {0, 0, 0, 0, 0, 11, 0, 0});
+    assert(pulse.accept(data) && std::isnan(pulse.rows[0].values[5]));
+    data.clear();
+    field(data, 279, {0, 0, 0, 77, 0, 11, 0, 0});
+    field(data, 256, {});
+    assert(pulse.accept(data) && pulse.done && pulse.rows[0].values[5] == 77);
+  }
+  {
     esphome::withings_manager::Control c;
     c.enable_history();
     c.set_access("test");
@@ -421,9 +501,10 @@ void test_history() {
       return c.dispatch(now,"test",op,ticket,arg);
     };
     assert(call("learn_start","1700000000")=="rejected");
+    assert(call("discover_users","1700000000")=="rejected");
     c.enable_learning();
     c.device_info=[](){return "02:00:00:00:00:01||";};
-    assert(call("info")=="1|0.15.0|WBS13|1|02:00:00:00:00:01||learn");
+    assert(call("info")=="1|0.16.0|WBS13|1|02:00:00:00:00:01||learn");
     assert(!c.accepts_readings());
     assert(call("learn_start","1700000000")=="rejected");
     assert(call("learn_start","17000000000")=="waiting");
@@ -454,6 +535,21 @@ void test_history() {
     now+=300000;
     assert(call("learn_read")=="expired");
     assert(!c.accepts_readings());
+    assert(call("discover_users","4294967296")=="rejected");
+    assert(call("discover_users","1700000000")=="[]" && c.accepts_readings());
+    sample(0,1700000001);
+    sample(UINT32_MAX,1700000001);
+    sample(125,1699999999);
+    sample(126,1700000004);
+    sample(126,1700000002);
+    sample(126,1700000002);
+    auto page = call("discover_users","1700000000");
+    assert(page=="[[126,1700000002,61.25]]" && call("history")=="[]");
+    sample(127,1700000003);
+    assert(call("discover_ack",page)=="stale");
+    page = call("discover_users","1700000000");
+    assert(page=="[[126,1700000002,61.25],[127,1700000003,61.25]]");
+    assert(call("discover_ack",page)=="ok");
     assert(call("learn_start","17000000001")=="waiting");
     sample(123,1700000002);
     assert(call("history_members","0000007b0")=="ok");
@@ -462,10 +558,30 @@ void test_history() {
     assert(call("learn_start","17000000000")=="waiting");
     sample(123,1700000004);
     assert(call("learn_read")=="known");
+    assert(call("discover_users","1700000000")=="[]");
     assert(call("history").find("[[123,1700000004,61.25,null,")==0);
     c.allow_settings=true;
     assert(call("queue",screen)=="rejected");
     std::puts("PASS M13 first sample, guest, ambiguity, timeout, dynamic routing and write guard");
+  }
+  {
+    esphome::withings_manager::Control c;
+    c.set_access("test");
+    c.enable_history();
+    c.enable_learning();
+    auto call = [&](const std::string& op, const std::string& arg="") {
+      return c.dispatch(1,"test",op,"",arg);
+    };
+    assert(call("manage")=="rejected" && call("rights")=="rejected");
+    c.enable_takeover();
+    assert(call("manage")=="rejected" && call("rights")=="profiles");
+    assert(call("history_members","0000007b1")=="ok");
+    assert(call("manage","unexpected")=="rejected" && !c.allow_settings);
+    assert(c.dispatch(1,"bad","manage","","")=="denied");
+    assert(call("manage")=="ok" && c.allow_settings && call("manage")=="ok");
+    assert(call("status_v4").find("|profiles")!=std::string::npos);
+    assert(call("learn_start","17000000001")=="rejected");
+    std::puts("PASS M38 explicit opt-in, routing and activation");
   }
   std::vector<User> users{{101, 1700000010}, {202, 0}};
   Batch b;
@@ -505,6 +621,69 @@ void test_history() {
       return true;
     }
   } disk;
+  {
+    Disk flash;
+    History queue;
+    const std::vector<User> none;
+    assert(queue.set_members("000000651000000ca0"));
+    queue.restore(flash, none);
+    Batch batch;
+    batch.done = true;
+    for (auto id : {101, 202, 0}) batch.rows.emplace_back(id, 1700000100).values[0] = 70;
+    assert(queue.collect(batch, none) && flash.writes == 1);
+    for (auto& r : batch.rows) r.values[5] = 77;
+    batch.done = false;
+    assert(!queue.collect(batch, none) && flash.writes == 1);
+    batch.done = true;
+    assert(queue.collect(batch, none) && queue.collect(batch, none) && flash.writes == 2);
+    auto offered = queue.page();
+    assert(offered.find(",77,") != std::string::npos && offered.find(",77,") == offered.rfind(",77,"));
+    auto& adult = batch.rows[0];
+    adult.values[5] = 88;
+    adult.values[1] = 13;
+    adult.values[0] = 71;
+    assert(queue.collect(batch, none) && flash.writes == 2);  // conflicting weight
+    adult.values[0] = NAN;
+    assert(queue.collect(batch, none) && flash.writes == 3 && queue.page() == offered);
+    History restarted;
+    assert(restarted.set_members("000000651000000ca0"));
+    restarted.restore(flash, none);
+    assert(restarted.page().find(",70,13,") != std::string::npos && !restarted.acknowledge(offered));
+    assert(queue.acknowledge(offered) && queue.size() == 1);
+    auto enriched = queue.page();
+    assert(enriched.find(",70,13,") != std::string::npos && enriched.find(",77,") != std::string::npos);
+    assert(!queue.acknowledge(offered) && queue.acknowledge(enriched) && flash.bytes.empty());
+    batch.rows.erase(batch.rows.begin()+1, batch.rows.end());
+    assert(queue.conflicts() == 1);
+    assert(queue.collect(batch, none) && queue.size() == 1);
+    auto pulse = queue.page();
+    assert(pulse.find(",null,null,null,null,null,88,") != std::string::npos);
+    assert(flash.bytes[3] == '2');
+    History replay;
+    assert(replay.set_members("000000651000000ca0"));
+    replay.restore(flash, none);
+    assert(replay.page() == pulse);
+    batch.rows[0].values[0] = 70;
+    batch.rows[0].values[5] = NAN;
+    assert(replay.collect(batch, none) && replay.page() == pulse && flash.bytes[3] == '1');
+    assert(replay.acknowledge(pulse) && replay.size() == 1);
+    assert(replay.page().find(",70,13,null,null,null,88,") != std::string::npos);
+    assert(queue.acknowledge(pulse) && queue.size() == 0);
+    batch.rows[0].values[0] = NAN;
+    assert(queue.collect(batch, none) && !queue.size());  // no arbitrary orphan metric
+    batch.rows[0].values[5] = 88;
+    std::puts("PASS M31 pulse-only flash replay and weight arriving during ACK");
+    History::Values weight;
+    weight.fill(NAN);
+    weight[0] = 70;
+    for (unsigned i = 0; i < History::CAPACITY; ++i) assert(queue.add(101, 1700000100+i, weight));
+    offered = queue.page();
+    batch.rows[0].values[0] = 70;
+    assert(queue.collect(batch, none) && queue.size() == History::CAPACITY);
+    assert(queue.acknowledge(offered) && queue.size() == History::CAPACITY - History::PAGE + 1);
+    assert(queue.page().find(",88,") != std::string::npos);
+    std::puts("PASS M30 late metrics, frozen ACK, permissions, flash replay and full queue");
+  }
   History source;
   source.restore(disk, users);
   assert(source.restored() == 0 && std::string(source.protection()) == "flash");
@@ -580,6 +759,8 @@ void replay_history() {
     row.values[5] = 75;
   }
   History before, after;
+  b.rows[0].values[5] = NAN;
+  b.rows.back().values[5] = NAN;
   before.restore(disk, users);
   assert(before.collect(b, users) && disk.bytes.size() == History::MAX_BYTES);
   const auto page = before.page();
@@ -587,16 +768,161 @@ void replay_history() {
   assert(before.acknowledge(page));
   after.restore(disk, users);
   assert(after.restored() == 256 && after.page() == page);
+  // The missing pulse arrives after HA has read a full queue's first page.
+  b.rows[0].values[5] = 75;
+  assert(after.collect(b, users) && after.page() == page);
   std::puts(TransferStats{}.report(0, after, true).c_str());
   while (after.size()) {
     const auto current = after.page();
     std::puts(current.c_str());
     assert(after.acknowledge(current));
   }
+  Batch late;
+  late.done = true;
+  late.rows.emplace_back(123, 1700000255).values[5] = 75;
+  assert(after.collect(late, users) && after.size() == 1);
+  std::puts(after.page().c_str());
+  assert(after.acknowledge(after.page()));
   assert(disk.bytes.empty());
 }
 
+void two_scales() {
+  using esphome::withings_manager::Control;
+  using esphome::withings_manager::History;
+  Control a,b;
+  a.set_access("test");
+  a.enable_history();
+  a.attach_second(b);
+  const std::string ble="02:00:00:00:00:02", identity="02:00:00:00:00:B2";
+  const auto route="2/"+ble+"/"+identity+"/";
+  auto call=[&](std::string verb, std::string ticket="", std::string arg="") {
+    return a.dispatch(9,"test",verb,ticket,arg);
+  };
+  a.awaiting_target=true;
+  assert(call(route+"info")=="rejected");
+  a.awaiting_target=false;
+  assert(call("slots")=="2");
+  b.bind_target=[&](const std::string& m, const std::string& i){return m==ble && i==identity;};
+  assert(call(route+"pair")=="rejected");
+  assert(call(route+"bind_target",ble,ble)=="rejected");
+  assert(call(route+"bind_target",ble,identity)=="ok");
+  assert(call(route+"manage")=="rejected");
+  a.allow_settings=true;
+  assert(call(route+"rights")=="profiles" && !b.allow_settings);
+  assert(call(route+"screens",std::string(32,'d'),"|"+screen)=="rejected");
+  assert(call(route+"screens","ticket","|x")=="rejected");
+  assert(call(route+"profiles","ticket","|x")=="rejected");
+  assert(call(route+"history_members","","000000651")=="ok");
+  assert(!a.history.managed() && b.history.managed());
+  struct Disk : History::Storage {
+    History::Bytes bytes;
+    bool read(History::Bytes& dest) override { dest = bytes; return true; }
+    bool write(const History::Bytes& data) override { bytes = data; return true; }
+  } disk_a, disk_b, routes;
+  struct Member { uint32_t id, skip; std::array<bool, 11> metrics{}; };
+  std::vector<Member> members{{101, 0}}, learned;
+  a.history.restore(disk_a, members);
+  b.history.load_members(routes);
+  assert(call(route+"history_members","","000000650")=="ok");
+  b.history.restore(disk_b, learned);
+  b.allow_pairing = true;
+  b.pair = [] {};
+  b.abort_pair = [] {};
+  assert(call(route+"pair").find("|pairing")!=std::string::npos);
+  assert(b.request_pin());
+  assert(call("pin","","123456")=="no_pin");
+  assert(call(route+"pin","","123456").find("|verifying")!=std::string::npos);
+  assert(b.pin()==123456 && a.pin()==-1);
+  b.paired(true);
+  History::Values values{};
+  values.fill(NAN);
+  values[0]=65;
+  assert(a.history.add(101,1798560000,values));
+  values[0]=70;
+  assert(b.history.add(101,1798560000,values));
+  bool reset=false;
+  a.reset_second=[&](){reset=true;return true;};
+  assert(call(route+"unlink")=="busy" && !reset);
+  a.history.checkpoint();
+  b.history.checkpoint();
+  auto first=call("history"), second=call(route+"history");
+  assert(first!=second);
+  History recovered_a, recovered_b;
+  recovered_a.restore(disk_a,members);
+  recovered_b.load_members(routes);
+  recovered_b.restore(disk_b,learned);
+  assert(recovered_a.page()==first && recovered_b.page()==second);
+  assert(call(route+"history_ack","",first)=="stale");
+  assert(call("2/"+ble+"/"+ble+"/history_ack","",second)=="rejected");
+  assert(call(route+"history_ack","",second)=="ok");
+  assert(a.history.size()==1 && b.history.size()==0);
+  assert(disk_b.bytes.empty() && !disk_a.bytes.empty());
+  assert(call(route+"manage")=="ok");
+  assert(call(route+"screens",std::string(32,'d'),"|"+screen).find("|queued|")!=std::string::npos);
+  assert(call(route+"unlink")=="busy" && !reset && !a.job.busy());
+  assert(call(route+"manage")=="ok");
+  call(route+"cancel",std::string(32,'d'));
+  assert(call(route+"unlink")=="ok" && reset && a.history.size()==1);
+  assert(call(route+"manage")=="rejected");
+  assert(call("history_ack","",first)=="ok");
+  Radio radio;
+  assert(radio.claim(0,100,false,false));
+  assert(!radio.claim(1,200,true,false) && radio.active==0);
+  assert(!radio.claim(0,500,false,false));
+  assert(radio.claim(1,700,false,false) && radio.active==1);
+  assert(!radio.claim(0,800,true,false));
+  assert(radio.claim(1,9000,false,false));
+  std::puts("PASS M28 two targets, independent queues, address guards and radio priority");
+}
+
 int main(int argc, char** argv) {
+    if (argc==1) two_scales();
+    {
+      uint64_t address = 0;
+      assert(target_mac("02:00:00:00:00:AF",address) && address==0x0200000000AFULL);
+      for (const char* bad : {"", "00:00:00:00:00:00","FF:FF:FF:FF:FF:FF",
+                              "02:00:00:00:00:AX", "02-00:00:00:00:AF"})
+        assert(!target_mac(bad,address));
+      esphome::withings_manager::Control control;
+      control.set_access("test");
+      control.awaiting_target = true;
+      assert(control.dispatch(0,"bad","nearby","start","")=="denied");
+      auto& scan = control.discovery;
+      assert(!scan.listening(0));
+      const uint32_t start = UINT32_MAX-400;
+      assert(control.dispatch(start,"test","nearby","start","")=="1|ok");
+      scan.observe(start,0x0200000000AFULL,"02:00:00:00:00:01",-75);
+      scan.observe(start+500,0x0200000000AFULL,"02:00:00:00:00:01",-63);
+      scan.observe(start+500,0x0200000000BEULL,"02:00:00:00:00:02",-55);
+      assert(control.dispatch(start+1500,"test","nearby","","")==
+             "1|ok|02:00:00:00:00:AF,02:00:00:00:00:01,-63,1|02:00:00:00:00:BE,02:00:00:00:00:02,-55,1");
+      assert(control.awaiting_target);
+      for (int i=1; i<=7; ++i) scan.observe(start+2000,i,"02:00:00:00:00:02",-65);
+      assert(scan.snapshot(start+2000,false).find("1|full|")==0);
+      assert(scan.snapshot(start+65000,false)=="1|ok" && !scan.listening(start+65000));
+      // A late observation must survive the end of the scan, including
+      // when the clock wraps. Do not collect any new rows after expiry.
+      esphome::withings_manager::Discovery late;
+      late.snapshot(start, true);
+      late.observe(start+59000,0x0200000000AFULL,"02:00:00:00:00:01",-55);
+      assert(!late.listening(start+65000));
+      late.observe(start+66000,0x0200000000BEULL,"02:00:00:00:00:02",-40);
+      assert(late.snapshot(start+70000,false)==
+             "1|ok|02:00:00:00:00:AF,02:00:00:00:00:01,-55,11");
+      assert(late.snapshot(start+124000,false)=="1|ok");
+      control.device_info = [] { return "pending||12"; };
+      control.bind_target = [](const std::string& a, const std::string& b) {
+        return a=="02:00:00:00:00:AF" && b=="02:00:00:00:00:BE";
+      };
+      assert(control.dispatch(0,"test","info","","").find("|pending||12")!=std::string::npos);
+      assert(control.dispatch(0,"test","pair","","")=="rejected");
+      assert(control.dispatch(0,"test","history_members","","")=="rejected");
+      assert(control.dispatch(0,"bad","bind_target","","")=="denied");
+      assert(control.dispatch(0,"test","bind_target","bad","")=="rejected");
+      assert(control.awaiting_target);
+      assert(control.dispatch(0,"test","bind_target","02:00:00:00:00:AF","02:00:00:00:00:BE")=="ok");
+      assert(!control.awaiting_target);
+    }
   if (argc == 3 && std::string(argv[1]) == "--learn") {
     // Exercise the real manager wire format with a synthetic complete batch.
     esphome::withings_manager::Control control;

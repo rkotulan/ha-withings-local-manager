@@ -4,6 +4,7 @@
 #include "key_store.h"
 #endif
 #include "transport.h"
+#include "target.h"
 #include "esphome/core/log.h"
 #include <ctime>
 #include <esp_random.h>
@@ -12,6 +13,17 @@
 namespace esphome::body_smart {
 void BodySmart::state_(const char* state) {
   if (status_) status_->publish_state(state);
+  if (on_status) on_status(state);
+}
+bool BodySmart::pause_for(uint32_t duration_ms) {
+  if (open_ || request_ || manager_->awaiting_target || manager_->job.busy() ||
+      parent()->state() != esp32_ble_tracker::ClientState::IDLE) return false;
+  pause_started_ = millis();
+  pause_duration_ = duration_ms;
+  paused_ = duration_ms != 0;
+  parent()->set_auto_connect(false);
+  state_(paused_ ? "paused" : "idle");
+  return true;
 }
 void BodySmart::restore_() {
   if (manager_->persist_history) {
@@ -22,10 +34,7 @@ void BodySmart::restore_() {
 
 static int bond_state(const uint8_t* addr);
 
-void BodySmart::setup() {
-  configured_address_ = parent()->get_address();
-  configured_mac_ = parent()->address_str();
-  if (inspect_only_) manager_->inspect_at(configured_mac_);
+void BodySmart::load_key_() {
 #ifdef USE_WLM_KEY_STORE
   if (!inspect_only_ && !wrapping_.empty()) {
     key_source_ = KeyStore(configured_mac_, expected_, wrapping_).load(key_);
@@ -43,16 +52,83 @@ void BodySmart::setup() {
     };
   }
 #endif
+}
+
+void BodySmart::setup() {
   parent()->set_auto_connect(false);
-  restore_();
+  setup_session_();
+  if (!managed_address_ || !manager_->history_enabled) return;
+  manager_->reset_second = [this]() {
+    if (parent()->state() != esp32_ble_tracker::ClientState::IDLE ||
+        request_ || open_ || second_->request_ || second_->open_) return false;
+    parent()->set_auto_connect(false);
+    parent()->set_address(configured_address_);
+    radio_ = Radio{};
+    second_.reset();
+    second_control_.reset();
+    setup_second_();
+    return true;
+  };
+  setup_second_();
+}
+
+void BodySmart::setup_second_() {
+  second_control_ = std::make_unique<withings_manager::ScaleControl>();
+  manager_->attach_second(*second_control_);
+  second_control_->job.check_profiles = withings_manager::check_roster;
+  second_control_->allow_pairing = manager_->allow_pairing;
+  second_control_->persist_history = manager_->persist_history;
+  second_ = std::make_unique<BodySmart>();
+  second_->primary_ = this;
+  second_->manager_ = second_control_.get();
+  second_->managed_address_ = true;
+  second_->set_ble_client_parent(parent());
+#ifdef USE_WLM_KEY_STORE
+  second_->wrapping_ = wrapping_;
+#endif
+  second_->setup_session_();
+}
+
+void BodySmart::setup_session_() {
+  if (managed_address_) {
+    if (!primary_) parent()->set_address(0);
+    manager_->awaiting_target = true;
+    manager_->bind_target = [this](const std::string& mac, const std::string& identity) {
+      if (configured_address_) return mac == configured_mac_ && identity == expected_;
+      uint64_t ble = 0, internal = 0;
+      if (!target_mac(mac, ble) || (!identity.empty() && !target_mac(identity, internal)) ||
+          request_ || open_ || parent()->state() != esp32_ble_tracker::ClientState::IDLE) return false;
+      if (primary_) {
+        if (primary_->expected_.empty() || !internal || primary_->request_ ||
+            mac == primary_->configured_mac_ || identity == primary_->expected_ ||
+            mac == primary_->expected_ || identity == primary_->configured_mac_) return false;
+        manager_->history_store.for_secondary(identity);
+        manager_->member_store.for_secondary(identity);
+      }
+      configured_address_ = ble;
+      configured_mac_ = mac;
+      expected_ = identity;
+      if (!primary_) parent()->set_address(ble);
+      load_key_();
+      restore_();
+      state_(key_.empty() ? "key required" : "idle");
+      return true;
+    };
+  } else {
+    configured_address_ = parent()->get_address();
+    configured_mac_ = parent()->address_str();
+    if (inspect_only_) manager_->inspect_at(configured_mac_);
+    load_key_();
+    restore_();
+  }
   manager_->bond_state = [this] {
     uint8_t peer[6];
-    const uint64_t address = parent()->get_address();
+    const uint64_t address = configured_address_;
     for (int i = 0; i < 6; ++i) peer[5-i] = uint8_t(address >> (8*i));
     return bond_state(peer);
   };
   manager_->device_info = [this] {
-    std::string info = configured_mac_ + "|" + expected_ + "|";
+    std::string info = (manager_->awaiting_target ? "pending" : configured_mac_) + "|" + expected_ + "|";
     for (const auto& member : users_) {
       if (info.back() != '|') info += ',';
       info += std::to_string(member.id);
@@ -60,7 +136,9 @@ void BodySmart::setup() {
     return info;
   };
   manager_->pair = [this] {
-    if ((!inspect_only_ && key_.empty()) || !ready_() || paused_ || open_ || parent()->state() != esp32_ble_tracker::ClientState::IDLE) {
+    auto* other = primary_ ? primary_ : second_.get();
+    if ((other && (other->request_ || other->open_)) ||
+        (!inspect_only_ && key_.empty()) || !ready_() || paused_ || open_ || parent()->state() != esp32_ble_tracker::ClientState::IDLE) {
       manager_->paired(false);
       return;
     }
@@ -80,7 +158,8 @@ void BodySmart::setup() {
       state_("idle");
     }
   };
-  state_(!inspect_only_ && key_.empty() ? "key required" : "idle");
+  state_(manager_->awaiting_target ? "waiting for HA" :
+         !inspect_only_ && key_.empty() ? "key required" : "idle");
 }
 
 static int bond_state(const uint8_t* addr) {
@@ -95,11 +174,29 @@ static int bond_state(const uint8_t* addr) {
 }
 
 bool BodySmart::parse_device(const esp32_ble_tracker::ESPBTDevice& device) {
-  if (parent()->state() != esp32_ble_tracker::ClientState::IDLE) return false;
+  const uint32_t now = millis();
+  if (!inspect_only_ && manager_->discovery.listening(now)) {
+    for (const auto& service : device.get_service_uuids()) {
+      const auto raw = service.get_uuid();
+      std::string identity;
+      if (raw.len == 16 && candidate(raw.uuid.uuid128, false, true, "", identity))
+        manager_->discovery.observe(now, device.address_uint64(), identity, device.get_rssi());
+    }
+  }
+  if (manager_->awaiting_target || paused_) return false;
   // The tracker dispatches listeners before clients. Enable this client for
   // exactly one matching advertisement, including after a cancelled attempt.
-  parent()->set_auto_connect(false);
-  const uint32_t now = millis();
+  if (parent()->state() == esp32_ble_tracker::ClientState::IDLE)
+    parent()->set_auto_connect(false);
+  if (second_ && !second_->manager_->awaiting_target) {
+    if (device.address_uint64() == second_->configured_address_)
+      return !request_ && second_->try_device_(device, now);
+    if (second_->request_ || device.address_uint64() != configured_address_) return false;
+  }
+  return try_device_(device, now);
+}
+
+bool BodySmart::try_device_(const esp32_ble_tracker::ESPBTDevice& device, uint32_t now) {
   if (!inspect_only_ && key_.empty()) return false;
   if (!request_ && (inspect_only_ || !manager_->accepts_readings())) return false;
   if (!ready_() || paused_ || open_ || !connection_delay_.ready(now, seen_, last_sighting_)) return false;
@@ -107,8 +204,12 @@ bool BodySmart::parse_device(const esp32_ble_tracker::ESPBTDevice& device) {
     const auto raw = service.get_uuid();
     if (raw.len != 16 || !candidate(raw.uuid.uuid128, request_,
             device.address_uint64()==configured_address_, expected_, identity_)) continue;
+    if (!request_ && bond_state(device.address()) != 1) return false;
+    auto& radio = primary_ ? primary_->radio_ : radio_;
+    if (!radio.claim(primary_ ? 1 : 0, now,
+                     parent()->state() != esp32_ble_tracker::ClientState::IDLE, request_))
+      return false;
     if (!request_) {
-      if (bond_state(device.address()) != 1) return false;
       manager_->transfers.begin(now, device.get_rssi());
       if (connection_delay_.begin()) {
         manager_->transfers.retry();
@@ -117,7 +218,8 @@ bool BodySmart::parse_device(const esp32_ble_tracker::ESPBTDevice& device) {
     }
     last_sighting_ = now;
     seen_ = true;
-    on_sighting_(device.get_rssi());
+    rssi_ = device.get_rssi();
+    on_sighting_(rssi_);
     parent()->set_address(device.address_uint64());
     parent()->set_auto_connect(true);
     state_("connecting");
@@ -128,6 +230,8 @@ bool BodySmart::parse_device(const esp32_ble_tracker::ESPBTDevice& device) {
 
 void BodySmart::close_(const char* state, bool disconnect) {
   if (!open_) return;
+  if (on_sync && !request_ && std::strcmp(state, "complete") == 0 && session_.batch.done)
+    on_sync(session_.device.firmware, session_.stored_count, rssi_);
   manager_->transfers.finish(millis(), state);
   ESP_LOGD("body_smart", "%s, elapsed=%lu ms secure=%d subscribed=%d groups=%u/%u repeated=%d", state,
            static_cast<unsigned long>(millis() - started_), secure_, subscribed_,
@@ -156,6 +260,11 @@ void BodySmart::close_(const char* state, bool disconnect) {
 
 void BodySmart::loop() {
   uint32_t now = millis();
+  if (second_) second_->loop();
+  if (paused_ && now - pause_started_ >= pause_duration_) {
+    paused_ = false;
+    state_("idle");
+  }
   connection_delay_.tick(now);
   if (!open_ && seen_ && now-last_sighting_ >= 34000 &&
       parent()->state()==esp32_ble_tracker::ClientState::IDLE) {
@@ -189,6 +298,7 @@ void BodySmart::loop() {
 }
 
 void BodySmart::gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* p) {
+  if (second_ && radio_.active == 1) return second_->gap_event_handler(event, p);
   if (!open_) return;
   if (event == ESP_GAP_BLE_READ_RSSI_COMPLETE_EVT && p->read_rssi_cmpl.status == ESP_BT_STATUS_SUCCESS &&
       parent()->check_addr(p->read_rssi_cmpl.remote_addr))
@@ -213,7 +323,8 @@ void BodySmart::gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_p
   }
 }
 
-void BodySmart::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t, esp_ble_gattc_cb_param_t* p) {
+void BodySmart::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t iface, esp_ble_gattc_cb_param_t* p) {
+  if (second_ && radio_.active == 1) return second_->gattc_event_handler(event, iface, p);
   using esp32_ble_tracker::ESPBTUUID;
   if (event == ESP_GATTC_OPEN_EVT) {
     parent()->set_auto_connect(false);
@@ -274,6 +385,7 @@ void BodySmart::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t, e
         return;
       }
       node_state = esp32_ble_tracker::ClientState::ESTABLISHED;
+      if (primary_) primary_->node_state = node_state;
       break;
     case ESP_GATTC_WRITE_DESCR_EVT:
       if (!descriptor_ || p->write.handle != descriptor_ || subscribed_) return;
@@ -462,17 +574,30 @@ bool BodySmart::publish_(const Batch& batch) {
   const uint32_t now = millis();
   fresh = manager_->history.fresh_dynamic(batch, manager_->job, users_, utc_now, now);
   matched = fresh;
+  const Reading* latest = nullptr;
+  // HA-routed members do not have a static sensor array.
+  if (on_latest && manager_->history.managed()) {
+    for (const auto& row : batch.rows)
+      if (row.user && row.has_weight() && manager_->history.active(row.user) &&
+          row.time > latest_time_ && (!latest || row.time > latest->time) &&
+          std::none_of(users_.begin(), users_.end(), [&](const auto& u) { return u.id == row.user; }))
+        latest = &row;
+  }
   for (auto& user : users_) {
     if (!manager_->history.active(user.id)) continue;
     const auto* reading = batch.latest(user.id, user.skip);
+    if (!reading || reading->time < user.published.time) {
+      for (const auto& row : batch.rows)
+        if (row.user == user.id && row.time == user.published.time) reading = &row;
+    }
     if (!reading) continue;
     matched = true;
-    if (reading->time <= user.last) continue;
+    if (!user.published.update(*reading, manager_->history.details(user.id),
+        [&](size_t i, float value) {
+          if (user.metrics[i]) user.metrics[i]->publish_state(value);
+        })) continue;
+    if (!latest || reading->time > latest->time) latest = reading;
     fresh |= manager_->job.fresh(reading->time, utc_now, now);
-    user.last = reading->time;
-    for (size_t i = 0; i < user.metrics.size(); i++)
-      if (user.metrics[i]) user.metrics[i]->publish_state(
-          !i || manager_->history.details(user.id) ? reading->values[i] : NAN);
     if (user.clock) {
       std::time_t seconds = reading->time;
       std::tm utc{};
@@ -480,6 +605,10 @@ bool BodySmart::publish_(const Batch& batch) {
       if (gmtime_r(&seconds, &utc) && std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc))
         user.clock->publish_state(text);
     }
+  }
+  if (latest && on_latest && latest->time > latest_time_) {
+    latest_time_ = latest->time;
+    on_latest(*latest, manager_->history.details(latest->user));
   }
   state_(matched ? "measurements received" : "no known measurements");
   return fresh;

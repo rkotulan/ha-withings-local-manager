@@ -6,6 +6,29 @@ The experimental `body_smart` component implements BLE transport, pairing and me
 
 ## First connection
 
+Already running an encrypted ESPHome Bluetooth proxy? Use the [proxy package](../README.md#adding-a-scale-to-an-existing-bluetooth-proxy) for read access. Keep the existing API key and node settings. The standalone example below is for a separate ESP32.
+
+### Two scales on one ESP32 (experimental)
+
+Use [the Manager setup steps](../README.md#m28) with a single BLE client, encrypted API and `address_from_ha: true`, `allow_key_update: true`, `store_history: true`. Keep one `body_smart` instance in YAML. The firmware creates a second target internally. Fixed-address nodes remain single-scale. Manager supplies each pair of addresses after boot.
+
+The original target keeps the existing API and storage. The second target accepts only requests scoped to its two addresses and learns local profile mappings. It has a separate measurement queue and acknowledgements. When persistence is enabled, the second queue has its own flash namespace. The two targets share one BLE connection and take turns on fresh advertisements. Simulations cover simultaneous wakeups, replay and matching user IDs and timestamps. Testing with two physical scales is pending.
+
+The second target starts in learning mode. After a confirmed full connection backup, Manager requests the write permissions compiled into the node using the scoped `manage` operation. The scoped `rights` query reports the upper limit. While the second target has a pending write, sample, pairing, active connection or undelivered measurements, `unlink` cannot release it. Successful unlinking recreates only the secondary session and leaves pairing, keys and historical stores intact. A replacement node must support both targets and the required management permissions.
+
+### Existing sensor transfer (M26)
+
+This is an opt-in maintenance operation for an existing full Manager link with a verified roster and weight bindings. Skip it on new installs. It changes the entity platform, device attachment and unique ID. The entity ID and registry entry ID stay stable. Check device-based automations separately. Rehearse on a copy of HA before proceeding.
+
+1. Back up HA including Recorder, the previous firmware and YAML. Drain the queue and finish all pending settings changes. Save a private forward and reverse plan for the exact registry. See [migration.py](../custom_components/withings_local_manager/migration.py) for the fields and checks. Each sensor needs an explicit profile and metric. Never infer ownership from order or a display name.
+2. Unload the ESPHome entry for this node and Manager. Keep the registry entries. Install firmware that no longer advertises the transferred sensors. Put the verified import plan at `config/withings_local_manager_migration.json` alongside the original `withings_local_manager_history.json` mapping. Load Manager first, then re-enable the node.
+3. Check all entity IDs, units, statistics and a new reading. Profiles without a stored Manager reading can initially show unknown. Move the plan and old weight mapping out of the config directory to private backup storage before changing profiles.
+4. To reverse the transfer with an unchanged roster, unload both entries, restore the original mapping, use the same plan with direction `restore` and load Manager. Restore the old firmware before re-enabling the ESPHome entry. If the registry or roster has diverged, use the pre-transfer backup.
+
+The plan is private administrative data. Never commit it, edit HA registry files directly or remove the ESPHome integration to force a transfer.
+
+### Standalone node setup
+
 Follow the [HA setup guide](../README.md#connect-an-existing-scale-without-a-backup) to generate a YAML file for your device. For manual setup copy [first-reading.example.yaml](first-reading.example.yaml) and the `components` directory together. The example uses a dedicated node named `body-smart-start`. It allows manual pairing and key entry, learns mappings in HA and disables profile and screen writes.
 
 Set these entries in ESPHome's private `secrets.yaml`.
@@ -13,7 +36,7 @@ Set these entries in ESPHome's private `secrets.yaml`.
 | Entry | Value |
 | --- | --- |
 | `wifi_ssid` and `wifi_password` | The local network credentials. |
-| `scale_ble_address` | The verified Bluetooth address. The wizard fills this in directly. |
+| `scale_ble_address` | The verified Bluetooth address. With addresses supplied by HA, the wizard uses a zero placeholder. |
 | `scale_device_address` | Only when the internal address differs. Uncomment `device_address` in the sample in this case. |
 | `body_smart_start_wlm_access` | A unique 64-character lowercase hex manager code. |
 | `body_smart_start_api_encryption_key` | A unique 32-byte ESPHome API key in Base64. |
@@ -31,7 +54,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/rkotulan/ha-withings-local-manager.git
-      ref: v0.15.0
+      ref: v0.16.0
       path: esphome/components
     refresh: never
     components: [withings_manager, body_smart]
@@ -39,7 +62,7 @@ external_components:
 
 ## Managed association key
 
-Use matching 0.15.0 components and manager. For an existing installation, keep the BLE address, verified identity, manager access code, pairing and member settings. Add `allow_key_update: true` to the existing `body_smart` block and set a static [ESPHome API encryption key](https://esphome.io/components/api/). Omit `association_key` to avoid compiling the scale key. Leaving it in the YAML retains a fallback in the firmware. Key updates are opt-in and unavailable on inspection nodes.
+Use matching 0.16.0 components and manager. For an existing installation, keep the BLE address, verified identity, manager access code, pairing and member settings. Add `allow_key_update: true` to the existing `body_smart` block and set a static [ESPHome API encryption key](https://esphome.io/components/api/). Omit `association_key` to avoid compiling the scale key. Leaving it in the YAML retains a fallback in the firmware. Key updates are opt-in and unavailable on inspection nodes.
 
 After one firmware installation, link the encrypted node, then open **Scale → Association key** as an HA administrator. Prefer HTTPS. On trusted local HTTP, review the warning and opt in before entering the key. Enter the existing scale key before pairing a new proxy. This saves to the ESP32 only. Use a new measurement to confirm that the scale recognizes the credential. The manager never reads the key back. Wait for pairing, sampling and settings transfers to finish first. On a timeout, check the status before trying again.
 
@@ -62,7 +85,27 @@ The client uses a BLE tracker listener before the client. Leave `auto_connect: f
 
 The public sample creates new example entities. It does not migrate an existing proxy's entity IDs, custom dashboards or history. A shared node running Bluetooth Proxy with three active connection slots needs `esp32_ble.max_connections: 4` to leave a slot for the scale. Keep credentials, captures, compiled images and household data private.
 
+## Optional takeover after learning (experimental)
+
+For an activated WBS13 with a known key, the setup wizard can generate `learn_members: true` with `allow_takeover: true`. This option defaults to false. It requires `address_from_ha: true`, managed key storage and an encrypted API. Leave `allow_settings`, `allow_screens` and `persist_history` off in learning mode. The Manager must establish the member routes and request activation before sending a reviewed roster. Keep the opt-in enabled after commissioning so Manager can resume management after a reboot. See [the takeover steps](../README.md#take-over-without-a-backup-experimental) before replacing any users.
+
 ## Measurement queue
+
+### Passive user detection
+
+Once the Manager has checked the target and synchronized known routes, `discover_users` enables observation on that scale. Its payload is the original ten-digit UTC start time in seconds. Only dynamic modes accept the request. Older proxies return `rejected` and manual enrollment remains available. A compatible Manager polls every 20 seconds.
+
+The response contains up to eight `[user_id, utc_seconds, kg]` rows, one per unknown ID. The separate volatile buffer excludes guests, invalid IDs, pulse-only samples and the active manual enrollment window. No composition fields enter the buffer. HA saves offers privately before echoing the exact page to `discover_ack`. A stale ACK leaves the buffer intact. Neither operation starts BLE or writes scale settings. Only an administrator’s confirmed assignment can add the ID to `history_members`. A busy measurement queue may delay the routing change until the next poll.
+
+### Managed profiles and measurement delivery
+
+Install the matching Manager first. With an existing confirmed roster use `managed_members: true` instead of `members`, along with `store_history: true`, `allow_key_update: true` and `address_from_ha: true`. Keep the BLE client idle with the zero address. The primary proxy advertises `managed` in the info response and waits for a roster. Enrollment still advertises `learn` and keeps its existing write restrictions. A second scale keeps its own routing table.
+
+A standalone pulse uses the usual history row with a null weight and only index 5 populated in the metric array. The sender preserves page contents until an exact acknowledgement. Flash snapshots with standalone pulses use WLM2, with the same row size as WLM1. The proxy reads both formats and writes WLM1 whenever all rows have weights. Drain the queue before downgrading. Older Managers cannot consume a standalone pulse page.
+
+The WBS13 driver uses the model descriptor in `components/withings_manager/models.h`. The Manager registry is in `custom_components/withings_local_manager/const.py`. Adding a driver requires its own identity checks, decoding fixtures, field mapping, separate firmware compatibility checks and physical validation before enabling any writes. Discovery alone must never authorize a model.
+
+The proxy merges missing metrics for the same scale, user and original second. Conflicting weights never merge. A metric without weight can complete a queued weighing but cannot create one. While HA is saving a page, retries return the exact same payload. Its acknowledgement releases only unchanged rows. Updated rows remain queued and are included in the flash snapshot when persistence is enabled. HA merges them into the original weighing. Missing heart rate alone does not trigger a BLE retry.
 
 Link the manager before enabling `store_history`. HA polls and acknowledges saved pages. A full queue of 256 measurements can block further syncs. Without `persist_history` pending measurements live in RAM. For static members you can opt into both settings to recover the queue after a reboot. IDs and pending readings in flash are personal data and have no additional encryption. Learning mode requires persistence off. Wait for HA to confirm the mappings after reboot.
 

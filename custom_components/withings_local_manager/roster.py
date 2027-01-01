@@ -88,25 +88,38 @@ def device_name(name):
     return text
 
 
-def build(base, profiles, zone, now, archive=None):
+def build(base, profiles, zone, now, archive=None, *, detected=None):
     """Keep unknown device fields and stable IDs, including on backup restoration."""
     validate_profiles(profiles)
     require(profiles, "empty")
     previous = {
         p["id"]: (p, u) for p, u in zip(base["profiles"], base["users"], strict=True)
     }
-    require(any(p["id"] in previous for p in profiles), "roster")
+    # A first write may start without a full backup. Every single ID must
+    # then come from an existing, verified assignment on this scale.
+    require(any(p["id"] in previous for p in profiles) or
+            (not previous and detected and set(detected) == {p["id"] for p in profiles}), "roster")
     known = {**(archive or {}), **previous}
     allocated = {u["id"] for _, u in known.values()}
+    # An observed user already exists on the device. Only the server-side
+    # detection store may supply these IDs, never a draft or an import.
+    detected = detected or {}
+    require(not known.keys() & detected.keys()
+            and detected.keys() <= {p["id"] for p in profiles}, "roster")
+    for uid in detected.values():
+        require(type(uid) is int and 0 < uid < 0xFFFFFFFF and uid not in allocated, "roster")
+        allocated.add(uid)
     users = []
     for p in profiles:
         old, original = known.get(p["id"], ({}, {}))
         row = deepcopy(original)
         if not old:
-            uid = secrets.randbelow(0xFFFFFFFE) + 1
-            while uid in allocated:
+            uid = detected.get(p["id"])
+            if uid is None:
                 uid = secrets.randbelow(0xFFFFFFFE) + 1
-            allocated.add(uid)
+                while uid in allocated:
+                    uid = secrets.randbelow(0xFFFFFFFE) + 1
+                allocated.add(uid)
             row.update(id=uid, fm=3, cr=now, att=0, ft=[])
         if p["name"] != old.get("name"):
             row["fn"] = device_name(p["name"])

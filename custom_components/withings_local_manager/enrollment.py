@@ -2,11 +2,11 @@
 
 import json
 import time
-from copy import deepcopy
 from uuid import uuid4
 
+from .detection import bind_draft
 from .history import identities
-from .model import require, validate_profiles
+from .model import require
 from .records import valid_values
 
 
@@ -14,6 +14,7 @@ async def enroll(runtime, msg, connection):
     """Bind one fresh authenticated measurement to a local profile after review."""
     bridge, history = runtime["bridge"], runtime["history"]
     require(bridge and bridge.data.get("local_only") and not history.closed, "disabled")
+    require(not bridge.data["pending"], "pending")
     action = msg["action"]
     current = runtime["state"]
     pending = runtime.get("enrollment")
@@ -26,7 +27,7 @@ async def enroll(runtime, msg, connection):
         require(
             profile and profile["id"] not in identities(bridge.data).values(), "roster"
         )
-        require(len(bridge.data["base"]["users"]) < 8, "roster")
+        require(len(bridge.data["base"]["users"]) + len(history.detection.extra()) < 8, "roster")
         await history.sync_members()
         require(history.routes, "proxy")
         token = uuid4().hex
@@ -77,7 +78,8 @@ async def enroll(runtime, msg, connection):
     require(
         type(uid) is int
         and 0 < uid < 0xFFFFFFFF
-        and uid not in identities(bridge.data),
+        and uid not in history.users()
+        and len(bridge.data["base"]["users"]) + len(history.detection.extra()) < 8,
         "roster",
     )
     require(
@@ -100,14 +102,7 @@ async def enroll(runtime, msg, connection):
         and msg.get("target") == profile["id"],
         "stale",
     )
-    data = deepcopy(bridge.data)
-    base = data["base"]
-    base["profiles"] = validate_profiles([*base["profiles"], profile])
-    base["users"].append({"id": uid, "sn": profile["initials"]})
-    # Store the mapping and its first sample atomically. Resume the merge on
-    # the next history tick if HA is interrupted between the two stores.
-    data["first_sample"] = row
-    await bridge.commit(data)
+    await bind_draft(bridge, profile, row)
     runtime.pop("enrollment")
     await history.sync_members()
     require("first_sample" not in bridge.data, "storage")
