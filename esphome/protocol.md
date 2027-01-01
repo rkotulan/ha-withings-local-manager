@@ -142,18 +142,20 @@ New enum member `Step::PROVISION` between `PROBE` and `REASON`. The 296 proof is
 
 Key generation happens once per session, in the proxy, using the hardware RNG already used for the challenge nonce (`esp_fill_random`, `body_smart.cpp` `proof_`). 32 printable bytes in the range 33–126, to match what `KeyStore` accepts and what the firmware stores as a NUL-terminated blob. The generated key is held in RAM and only committed after `LEAVE` confirms the scale accepted it.
 
+Installation-state reporting. The existing `observed_scale` hook that fills `scale_status` `installation` fires only on the `REASON` step (`body_smart.cpp`, guarded by `step == REASON`). The provisioning branch never reaches `REASON`, so it must report the parsed identity (firmware and factory state) itself at `PROBE`; otherwise `installation` stays `unknown` and the factory gate used by the dispatch and UI below never activates.
+
 #### Transport whitelist (`transport.h`)
 
 `permitted()` gates every outgoing frame. Command 308 is not currently allowed and must be added with a hard gate, mirroring how 275 is gated today:
 
 ```
 case 308: return provisioning && manager.allow_pairing && session.provisioning &&
-                 session.step == Session::Step::PROBE && session.device.uninstalled &&
+                 session.step == Session::Step::PROVISION && session.device.uninstalled &&
                  session.device.matched && session.device.firmware == 1311 &&
                  <frame is cmd 308 with exactly one field 310 of length 33, first byte 32>;
 ```
 
-The frame shape is checked exactly as 296 and the setting writes are checked: fixed command, fixed single field tag 310, length `32+1`, leading length byte `32`. This guarantees a provisioning node can emit 308 only at the one valid moment, to a factory scale, and never on an installed one.
+The frame shape is checked exactly as 296 and the setting writes are checked: fixed command, fixed single field tag 310, length `32+1`, leading length byte `32`. The gated step is `PROVISION`, not `PROBE`: `permitted()` runs when the frame is fragmented (in `pump_`), after `receive()` has already advanced the step while queuing 308 — the same ordering by which 275 is gated on `SETUP`. This guarantees a provisioning node can emit 308 only at the one valid moment, to a factory scale, and never on an installed one.
 
 #### Persistence (`key_store.h`)
 
@@ -161,6 +163,7 @@ The generated key must survive a reboot as safely as an HA-delivered key, but it
 
 - `USE_WLM_KEY_STORE` is already compiled in whenever `allow_key_update` is set; the 32-byte wrapping KEK (`wrapping_`, HKDF-SHA256 of the node API key) is in scope.
 - Add `KeyStore::seal_local(const std::string& plain, std::string& active)`: AES-256-GCM encrypt the 32 plaintext bytes under the KEK with a fresh 12-byte nonce and the same AAD `wlm/v1|address|identity`, producing the 60-byte `Record`, then write and read-back-verify through the existing `save()` machinery. On success `active` becomes the key and `key_source` becomes `stored` — indistinguishable from an HA transfer, by design, because the trust root (the compiled KEK) is the same.
+- AAD binding: the record is tied to `address` and `identity`, so the seal must use the exact pair a later normal session will use to `load()`. A factory unit reached through `address_from_ha` may not have its internal identity bound yet; bind it (or defer the seal until it is known) before sealing, or the record fails the AAD check on the next boot and loads as `storage_error`.
 - Persist only after the scale confirms setup (`LEAVE` reached), never on send. Do not retry an uncertain write; a later `scale_status` read is read-only, as with `key_save`.
 
 An alternative — a distinct `key_source: "generated"` storing a separate plaintext-free record — was rejected: it duplicates the record format and the reader for no security gain, since both ultimately rest on the compiled KEK (`README.md` already notes the compiled wrapping key does not resist full firmware extraction).
@@ -174,7 +177,7 @@ A dedicated verb `provision` / `provision_start`, separate from `pair`, exactly 
 - `allow_pairing` is on (`can_pair`) and no job, pairing or sampling is in flight;
 - the request carries an explicit confirmation, mirroring how `key_save` requires a deliberate admin action.
 
-It reuses the existing `pair_state_` progression (`pairing → [pin] → verifying → paired` / `pair_failed`) so the manager, bridge and panel need no new status vocabulary. On success `key_status` reports `stored` (the locally sealed record) and `scale_status` reports the post-setup `installation`. The `info` capability string gains a `provision` token (beside `learn` / `managed`) so the panel can tell a provisioning-capable node from an ordinary one without probing.
+It reuses the existing `pair_state_` progression (`pairing → [pin] → verifying → paired` / `pair_failed`) so the manager, bridge and panel need no new status vocabulary. On success `key_status` reports `stored` (the locally sealed record) and `scale_status` reports the post-setup `installation`. The `info` capability field is today a single mutually-exclusive slot (`learn` / `managed` / empty, `control.h`), so provisioning capability cannot simply be appended beside them: widen it to a delimited list or add a separate capability field, so the panel can tell a provisioning-capable node from an ordinary one without probing.
 
 #### UI and pairing flow (`panel.js`)
 
