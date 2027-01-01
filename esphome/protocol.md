@@ -165,10 +165,33 @@ The generated key must survive a reboot as safely as an HA-delivered key, but it
 
 An alternative — a distinct `key_source: "generated"` storing a separate plaintext-free record — was rejected: it duplicates the record format and the reader for no security gain, since both ultimately rest on the compiled KEK (`README.md` already notes the compiled wrapping key does not resist full firmware extraction).
 
-#### Manager dispatch and HA side (`control.h`, panel, onboarding)
+#### Manager dispatch (`control.h`)
 
-- A dedicated verb `provision` / `provision_start`, separate from `pair`, exactly as `inspect_*` verbs are kept separate, so a provisioning request can never fall through into ordinary pairing. Gated on `scale_status` installation reporting `factory`, on `provision_key` being compiled in, and on explicit administrator confirmation. `key_status` reports the resulting `stored` source through the existing `panel.js` plumbing.
-- The onboarding/wizard gains a factory-scale path distinct from "enter the existing key": discover the factory unit, confirm it reports `factory`, start provisioning, wait for completion, then confirm with a fresh measurement — reusing the existing reading check.
+A dedicated verb `provision` / `provision_start`, separate from `pair`, exactly as the `inspect_*` verbs are kept separate today, so a provisioning request can never fall through into ordinary pairing. It is accepted only when:
+
+- the node was compiled with `provision_key` (advertised to the panel, see below);
+- the most recent identity reply reported `installation` = `factory` (`observed_scale`, tag 300 = 1); an `installed` or `unknown` state is refused;
+- `allow_pairing` is on (`can_pair`) and no job, pairing or sampling is in flight;
+- the request carries an explicit confirmation, mirroring how `key_save` requires a deliberate admin action.
+
+It reuses the existing `pair_state_` progression (`pairing → [pin] → verifying → paired` / `pair_failed`) so the manager, bridge and panel need no new status vocabulary. On success `key_status` reports `stored` (the locally sealed record) and `scale_status` reports the post-setup `installation`. The `info` capability string gains a `provision` token (beside `learn` / `managed`) so the panel can tell a provisioning-capable node from an ordinary one without probing.
+
+#### UI and pairing flow (`panel.js`)
+
+The panel already has every surface this needs; provisioning slots into three of them rather than adding a new screen.
+
+1. **Factory state stops being a dead end.** Today a factory scale ends the guided wizard and the diagnostics note with "activate with the manufacturer" (`deviceGuide`, the `installation === "factory"` branch, and the diagnostics factory note). On a provisioning-capable node this becomes an actionable step: the 5-step guide (`Connect ESP32 → Find your scale → Enter the association key → Check Bluetooth pairing → Weigh in`) keeps its shape, but step 3 offers **"Generate a new key on the ESP32"** instead of "Enter the existing key" when the scale reports factory and the node advertises `provision`. A node without the capability keeps today's dead-end copy unchanged.
+
+2. **Association key fold gains a generate action.** `associationForm` renders the `key_source` label (`missing` / `firmware` / `stored` / …) and, over HTTPS, the existing-key input with **Save to ESP32** (`save-association`). For a factory scale on a provisioning node it adds a **Generate new key** button with an explicit confirmation checkbox (the `lab-confirm` / `learn-confirm` pattern) and a clear warning that it writes a brand-new secret and must never be used on an activated scale. This action is simpler than key entry: it needs no HTTPS / SubtleCrypto (`canSealKey`) gate, because nothing secret passes through the browser — the key is generated on the ESP32, sealed there, and never displayed or returned.
+
+3. **Bluetooth pairing fold drives the write.** Provisioning reuses the pairing UX: a `dev-provision` action parallel to `dev-pair`, the same `dev-stop_pair` cancel, and the same 90-second window and state labels. Whether the factory setup-window write raises a BLE passkey request is an open question; if it does, the existing `dev-pin` PIN entry is reused as-is, and if it does not, the flow simply skips the `pin` state, which the panel already tolerates. On `paired`, `key_source` flips to `stored` and (pending the installed-state question) `installation` flips to `installed`, so the guided wizard advances into the normal step 4/5 reading check with no special casing.
+
+After provisioning, every later connection is an ordinary authenticated weigh-in against the now-stored key — there is no second provisioning path at runtime.
+
+#### Setup form and onboarding (`panel.js` setup page, `onboarding.py` / `wizard.py`)
+
+- The compile-time setup form gains a `provision_key` opt-in beside `enable-pair` and `start-takeover`, defaulting off, with experimental/warning copy and the same constraint surfacing used for takeover (`takeover_yaml`-style validation error when prerequisites such as `allow_key_update` are missing). The generated YAML omits `association_key` and sets `provision_key: true` together with `allow_pairing: true` and `allow_key_update: true`.
+- The wizard/onboarding factory path mirrors the existing "enter the existing key" path but inverts it: discover the factory unit, confirm via a read-only identity check that it reports `factory` (the `inspect_only` machinery already reads this without a key), provision, wait for completion, then confirm with a fresh measurement — reusing the existing reading check and its freshness rules.
 
 #### Open questions (blocking; need a factory or spare WBS13)
 
